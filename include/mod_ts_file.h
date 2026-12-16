@@ -4,16 +4,19 @@
 #include <iostream>
 #include <fstream>
 #include <vector>
-#include <string.h>
-#include <thread>
-#include <mutex>
+#include <string>
 #include <cstring>
+#include <thread>
+#include <atomic>
 #include <utility>
 #include <cstdint>
 #include <ctime>
 #include <cstdlib>
 #include <algorithm>
 #include <memory>
+#include <map>
+#include <set>
+#include <random>
 #include "parse_json.h"
 
 #define STREAMTYPE_11172_VIDEO 0x01
@@ -57,6 +60,8 @@
 #define STREAM_ID_ANCILLARY_STREAM    0xf9
 #define STREAM_ID_PROGRAM_STREAM_DIRECTORY  0xff
 
+#define NULL_PID 0x1FFF
+
 /*------------------------------- Base Struct -------------------------------*/
 typedef struct TsPacketHeader
 {
@@ -68,9 +73,6 @@ typedef struct TsPacketHeader
     unsigned transport_scrambling_control   : 2; //传输加扰控制
     unsigned adaption_field_control         : 2; //自适应控制: 01仅含有效负载, 10仅含调整字段, 11含有调整字段和有效负载。00解码器不进行处理
     unsigned continuity_counter             : 4; //连续计数，4 bits，range:0-15
-public:
-    static std::unique_ptr<TsPacketHeader> parseTsPacketHeader(u_char* buffer, int buffer_length);
-    static void writeTsPacketHeaderToChar(const TsPacketHeader* header, char* buffer);
 } TsPacketHeader;    //32 bits, 4 bytes
 
 typedef struct Program{
@@ -96,7 +98,7 @@ typedef struct TsPAT{
     unsigned network_PID                    :13;
     unsigned CRC_32                         :32;
 public:
-    static std::unique_ptr<TsPAT> parsePAT(u_char* buffer, int buffer_length);
+    static std::unique_ptr<TsPAT> parsePAT(const uint8_t* buffer, int buffer_length);
 }TsPAT;
 
 typedef struct TsPmtStream
@@ -104,7 +106,7 @@ typedef struct TsPmtStream
     unsigned stream_type     : 8; // 指示特定PID的节目元素包的类型。该处PID由elementary PID指定
     unsigned elementary_PID  : 13; // 该域指示TS包的PID值。这些TS包含有相关的节目元素
     unsigned ES_info_length  : 12; // 前两位bit为00。该域指示跟随其后的描述相关节目元素的byte数
-    unsigned descriptor;
+    std::vector<uint8_t> descriptor; // ES_info 原始描述符字节（TLV）
 } TS_PMT_Stream;
 
 typedef struct TsPMT
@@ -126,40 +128,11 @@ typedef struct TsPMT
     // 该PCR值对应于由节目号指定的对应节目，如果对于私有数据流的节目定义与PCR无关，这个域的值将为0x1FFF。
     unsigned reserved_4                     : 4; // 预留为0x0F
     unsigned program_info_length            : 12; // 前两位bit为00。该域指出跟随其后对节目信息的描述的byte数。
-
-    std::vector<TsPmtStream> PMT_Stream; // 每个元素包含8位，指示特定PID的节目元素包的类型。该处PID由elementary PID指定
-    unsigned reserved_5                     : 3; // 0x07
-    unsigned reserved_6                     : 4; // 0x0F
+    std::vector<TsPmtStream> PMT_Stream;
     unsigned CRC_32                         : 32;
 public:
-    static std::unique_ptr<TsPMT> parsePMT(u_char* buffer, int buffer_length);
+    static std::unique_ptr<TsPMT> parsePMT(const uint8_t* buffer, int buffer_length);
 }TsPMT;
-
-typedef struct PesPacketHeader{
-    u_char start_code_prefix[3];        // 0x000001
-    u_char stream_id[1];                // Audio streams (0xC0-0xDF), Video streams (0xE0-0xEF)
-    u_char pes_packet_length[2];        // 0 means any length
-}PesPacketHeader;   // 6 bytes
-
-typedef struct OptionalPesHeader
-{
-    unsigned marker_bits                    : 2;    // 10 binary or 0x2 hex
-    unsigned scrambling_control             : 2;    // 00 implies not scrambled
-    unsigned priority                       : 1;
-    unsigned data_alignment_indicator       : 1;    // 1 indicates that the PES packet header is immediately followed by the video start code or audio syncword
-    unsigned copyright                      : 1;    // 1 implies copyrighted
-    unsigned original_or_copy               : 1;    // 1 implies original
-    unsigned pts_dts_indicator              : 2;    // 11 = both present, 01 is forbidden, 10 = only PTS, 00 = no PTS or DTS
-    unsigned escr_flag                      : 1;
-    unsigned escr_rate_flag                 : 1;
-    unsigned dsm_trick_mode_flag            : 1;
-    unsigned additional_copy_info_flag      : 1;
-    unsigned crc_flag                       : 1;
-    unsigned extension_flag                 : 1;
-    unsigned pes_header_length              : 8;
-public:
-    static std::unique_ptr<OptionalPesHeader> parseOptionalPesHeader(u_char* buffer, int buffer_length);
-} OptionalPesHeader;    //24 bits, 3 bytes
 
 typedef enum ModTsFileStatus{
     Running,
@@ -170,124 +143,126 @@ typedef enum ModTsFileStatus{
 /*------------------------------- Working Func -------------------------------*/
 class ModTsFile{
 public:
-    // 给删除任务初始化用，接收 unique_ptr 转移所有权
+    // 接收 unique_ptr 转移所有权
     ModTsFile(std::unique_ptr<TaskParam> task_param);
 
     ~ModTsFile();
     bool Start();
     void Stop();
-    bool Success();
+    // 线程是否已结束
+    bool Finished() const;
+    // 线程是否成功结束（未出错且未被中止）
+    bool Success() const;
 
 private:
-    // 重新整理传入的param列表
     bool arrangeParamList();
-    bool clearParamList();
 
     // 线程相关
     void doParsing();
-    bool threadInit();
     void threadDeinit();
-    ModTsFileStatus    threadRunning();
-    std::mutex          thread_mut;
+    ModTsFileStatus threadRunning();
+    ModTsFileStatus processPayloadPacket(Media media_type, int pid, int payload_pos,
+                                         bool pusi, int& loss_repeat_ans);
+    std::vector<std::vector<uint8_t>> extractPsiSections(int pid, int payload_start, bool pusi);
 
     /*----------------------------解析------------------------------*/
     // 找到就返回pts/dts的相对位置的position_pair，注意是相对位置，从buffer的起始位置开始算
-    std::pair<unsigned, unsigned> findPtsfromPes(u_char* buffer, int buffer_length);
+    // 返回 {0,0} 表示无合法 PTS/DTS 或长度不足
+    std::pair<unsigned, unsigned> findPtsfromPes(const uint8_t* buffer, int buffer_length);
 
     /*----------------------------时间相关------------------------------*/
-    // 从两个u int 64中获得一个时间差，也就是将△pts转换为时间△time
-    double getTimeDiff(u_int64_t start_pts, u_int64_t end_pts);
-    // 将所有的pattern叠加，获得当前时间节点的pts修改量
-    // pid 参数用于 PID 直接匹配模式，当 pattern 指定了 target_pid 时优先使用 PID 匹配
-    int64_t getPtsChange(Media media_type, int pid, u_int64_t cur_pts);
+    // 从两个 PTS 中获得时间差（秒），处理 33 位回绕
+    double getTimeDiff(uint64_t start_pts, uint64_t end_pts) const;
+    // 将匹配的 pattern 叠加，获得当前时间节点的 pts 修改量
+    int64_t getPtsChange(Media media_type, int pid, uint64_t cur_pts);
     // 返回-1，代表删除，返回0，代表不变，返回1，代表重复
     int shouldDeleteThisPack(Media media_type, int pid);
     // 查找此处是否需要填充空包
     bool shouldFillWithNull(Media media_type, int pid);
-    // 修改PTS
-    bool changePTS(u_char* buffer, int buffer_length, int64_t pts_change);
+    // 0~100 百分比判定
+    bool rollPercent(double percent);
+    // 修改PTS（prefix_bits: 0x2=仅PTS，0x3=PTS+DTS 中的 PTS）
+    bool changePTS(uint8_t* buffer, int buffer_length, int64_t pts_change, uint8_t prefix_bits = 0x2);
     // 修改DTS
-    bool changeDTS(u_char* buffer, int buffer_length, int64_t pts_change);
-    // 从buffer生成u_int64_t的pts`
-    u_int64_t combinePts(char buffer[5]);
-    // 从u_int64_t的pts写入buffer[5] (PTS和DTS格式相同，可用同一函数)
-    void rewritePts(char* payload, u_int64_t pts);
+    bool changeDTS(uint8_t* buffer, int buffer_length, int64_t dts_change);
+    // 从buffer生成 uint64_t 的 pts
+    uint64_t combinePts(const uint8_t buffer[5]) const;
+    // 从 uint64_t 的 pts 写入 buffer[5]（PTS 和 DTS 格式相同，可用同一函数）
+    void rewritePts(char* payload, uint64_t pts, uint8_t prefix_bits);
     void writeNullPack(char* payload, int buffer_length);
+    // 写出数据包（写前按 PID 应用重复包产生的 CC 偏移）
+    bool writePacket(uint8_t* pkt);
+    bool writeOutput(const uint8_t* pkt);
 
     /*----------------------------辅助------------------------------*/
-    // 文件相关
-    std::string removeSuffix(const std::string& str, const std::string& suffix);
-    bool changeOutputFile(std::ofstream* file_out, std::string& file_name, int slice_count);
-
     // pmt表相关
     // 从新的pat中更新pmt列表，删除当前不再存在的pmt结构
     void refreshPmtPidList();
-    bool hasPmtNodeFromList(const int pid);
+    bool hasPmtNodeFromList(const int pid) const;
     bool refreshPmtNodeIntoList(const int pid, std::unique_ptr<TsPMT> pmt);
-    bool isPmtPacket(const int pid);
-    bool isAudioPacket(const int pid);
-    bool isVideoPacket(const int pid);
-    uint8_t getStreamTypeByPid(const int pid);  // 内部辅助函数
-    bool isVideoStream(uint8_t streamType);
-    bool isAudioStream(uint8_t streamType);
+    bool isPmtPacket(const int pid) const;
+    bool isAudioPacket(const int pid) const;
+    bool isVideoPacket(const int pid) const;
+    uint8_t getStreamTypeByPid(const int pid) const;
+    static bool isVideoStream(uint8_t streamType);
+    static bool isAudioStream(uint8_t streamType);
     // PID 模式相关：检查是否有 pattern 指定了该 PID
-    bool hasPidPattern(const int pid);
+    bool hasPidPattern(const int pid) const;
 
 private:
-    // 初始化传递进来的参数（unique_ptr 管理所有权）
     std::unique_ptr<TaskParam> task_param_;
 
-    // 按类型分类参数（unique_ptr 管理所有权）
+    // 按类型分类参数
     std::unique_ptr<FuncPattern> cut_param_;
-    std::vector<std::unique_ptr<FuncPattern>> pts_pattern_list_;        // pts跳变的参数
-    std::vector<std::unique_ptr<FuncPattern>> loss_repeat_list_;        // 重复/丢包参数列表
-    std::vector<std::unique_ptr<FuncPattern>> ts_err_list_;             // ts层文件数据变更
+    std::vector<std::unique_ptr<FuncPattern>> pts_pattern_list_;        // pts 跳变的参数
+    std::vector<std::unique_ptr<FuncPattern>> loss_repeat_list_;        // 重复/丢包/删除表参数列表
+    std::vector<std::unique_ptr<FuncPattern>> ts_err_list_;             // 空包替换参数
 
     // 文件相关
     std::fstream file_in_;
     std::ofstream file_out_;
 
     // buffer
-    u_char buffer[TS_PACKET_LENGTH];
+    uint8_t buffer[TS_PACKET_LENGTH];
 
-    // 启动相关
-    bool be_started_;
-    bool be_success_;
-
-    // 线程相关
-    bool thread_be_running_;
+    // 启动/线程相关（跨线程访问的状态均为原子变量）
+    std::atomic<bool> be_started_;
+    std::atomic<bool> be_success_;
+    std::atomic<bool> finished_;
+    std::atomic<bool> stop_requested_;
     std::thread parsing_thread_;
-    ModTsFileStatus statu_;
 
     // 时间相关
-    u_int64_t start_pts_;
-    u_int64_t cur_pts_;
+    bool has_start_pts_;
+    uint64_t start_pts_;
+    uint64_t cur_pts_;
     double cur_time_;
     double start_time_;
     double end_time_;
 
-    // ts文件的各种相关参数（unique_ptr 管理）
+    // TS 解析状态
     std::unique_ptr<TsPAT> pat_;
     std::vector<std::pair<int, std::unique_ptr<TsPMT>>> pmt_pair_list_; // 随时会被更新
+    std::map<int, std::vector<uint8_t>> psi_buffers_;                  // PSI section 重组缓冲
+    std::set<int> psi_parse_warned_;                                   // 已告警过的 PID
+    std::map<int, int> cc_shift_;                                      // 重复包导致的每 PID CC 偏移
+    std::mt19937 rng_;                                                 // 每实例独立随机数引擎
 
     // 统计信息
-    long long get_packet_cnt = 0;               // 获得的总packet数量
-    long long write_packet_cnt = 0;             // 写入的总packet数量
-
+    long long get_packet_cnt = 0;               // 成功读入的完整 packet 数量
+    long long write_packet_cnt = 0;             // 写入的总 packet 数量
     long long repeated_pack_cnt = 0;
     long long lossed_pack_cnt = 0;
-
+    long long cut_skipped_cnt = 0;
     long long pat_packet_cnt = 0;
     long long pmt_packet_cnt = 0;
     long long audio_pack_cnt = 0;
     long long video_pack_cnt = 0;
-
-
     long long unknown_packet_cnt = 0;
-
+    long long null_pid_packet_cnt = 0;
+    long long adaptation_only_cnt = 0;
+    long long scrambled_pack_cnt = 0;
+    long long null_pack_cnt = 0;
 };
-
-/*------------------------------- Debugging Func -------------------------------*/
-void printBinaryDigits(unsigned char byte);
 
 #endif  //_MOD_TS_FILE_H_

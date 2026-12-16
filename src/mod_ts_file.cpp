@@ -1,349 +1,381 @@
 #include "mod_ts_file.h"
 #include <iostream>
+#include <cmath>
+#include <cinttypes>
+#include <cstdio>
+#include <chrono>
+#include <limits>
+#include <system_error>
 #include "common/Log.h"
 
+namespace {
+
+const int64_t kPtsMod = (1LL << 33);      // 33 位 PTS 周期（2^33）
+const uint64_t kPtsModU = (1ULL << 33);   // 无符号形式
+
+// CRC-32/MPEG-2：poly=0x04C11DB7，init=0xFFFFFFFF，不反射，不取反
+bool verifyCrc32Mpeg(const uint8_t* data, int len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (int i = 0; i < len; i++) {
+        crc ^= (static_cast<uint32_t>(data[i]) << 24);
+        for (int b = 0; b < 8; b++) {
+            if (crc & 0x80000000u) {
+                crc = (crc << 1) ^ 0x04C11DB7u;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    return crc == 0;
+}
+
+// 校验 5 字节 PTS/DTS 字段的 marker 位
+// is_dts=false: 前缀 0010 或 0011（分别对应仅 PTS 与 PTS+DTS 中的 PTS）
+// is_dts=true : 前缀 0001
+bool validTimestampField(const uint8_t* p, bool is_dts) {
+    if (is_dts) {
+        return (p[0] & 0xF0) == 0x10 && (p[0] & 0x01) && (p[2] & 0x01) && (p[4] & 0x01);
+    }
+    return (p[0] & 0xE0) == 0x20 && (p[0] & 0x01) && (p[2] & 0x01) && (p[4] & 0x01);
+}
+
+// 对 33 位 PTS 做模 2^33 加法（change 可为负，任意 int64_t 都不会溢出）
+uint64_t wrapPtsDelta(uint64_t pts, int64_t change) {
+    int64_t rem = change % kPtsMod;
+    int64_t base = static_cast<int64_t>(pts % kPtsModU);
+    int64_t value = (base + rem) % kPtsMod;
+    if (value < 0) {
+        value += kPtsMod;
+    }
+    return static_cast<uint64_t>(value);
+}
+
+int64_t satAdd(int64_t a, int64_t b) {
+    if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+        return std::numeric_limits<int64_t>::min();
+    }
+    return a + b;
+}
+
+const char* mediaName(Media media) {
+    switch (media) {
+        case Media::all:    return "all";
+        case Media::audio:  return "audio";
+        case Media::video:  return "video";
+        case Media::others: return "others";
+        default:            return "unknown";
+    }
+}
+
+bool patternInWindow(const FuncPattern* pattern, double cur_time) {
+    if (pattern->start_sec >= 0 && cur_time < static_cast<double>(pattern->start_sec)) {
+        return false;
+    }
+    if (pattern->end_sec >= 0 && cur_time > static_cast<double>(pattern->end_sec)) {
+        return false;
+    }
+    return true;
+}
+
+bool patternExpired(const FuncPattern* pattern, double cur_time) {
+    return pattern->end_sec >= 0 && cur_time > static_cast<double>(pattern->end_sec);
+}
+
+bool patternMatches(const FuncPattern* pattern, Media media_type, int pid) {
+    if (pattern->target_pid >= 0) {
+        return pattern->target_pid == pid;
+    }
+    return pattern->media == Media::all || pattern->media == media_type;
+}
+
+}  // namespace
+
 /*------------------------------- Base Struct -------------------------------*/
-std::unique_ptr<TsPAT> TsPAT::parsePAT(u_char* buffer, int buffer_length) {
-    if(buffer == nullptr || buffer_length < 8){
+std::unique_ptr<TsPAT> TsPAT::parsePAT(const uint8_t* buffer, int buffer_length) {
+    if (buffer == nullptr || buffer_length < 8) {
+        return nullptr;
+    }
+
+    if (buffer[0] != 0x00) {
+        return nullptr;
+    }
+    uint8_t byte1 = buffer[1];
+    uint8_t section_syntax_indicator = (byte1 >> 7) & 0x01;
+    uint8_t zero = (byte1 >> 6) & 0x01;
+    if (section_syntax_indicator != 1 || zero != 0) {
+        return nullptr;
+    }
+
+    int section_length = ((byte1 & 0x0F) << 8) | buffer[2];
+    int total_len = 3 + section_length;
+    // section_length 最小 9（transport_stream_id 2 + version 1 + section_number 1 + last_section_number 1 + CRC 4）
+    if (section_length < 9 || total_len > buffer_length || total_len > 4096) {
+        return nullptr;
+    }
+    if ((buffer[5] & 0x01) == 0) {
+        // current_next_indicator == 0：尚未生效，忽略
+        return nullptr;
+    }
+    if (!verifyCrc32Mpeg(buffer, total_len)) {
         return nullptr;
     }
 
     std::unique_ptr<TsPAT> packet(new TsPAT());
+    packet->table_id                 = buffer[0];
+    packet->section_syntax_indicator = section_syntax_indicator;
+    packet->zero                     = zero;
+    packet->reserved_1               = (byte1 >> 4) & 0x03;
+    packet->section_length           = static_cast<unsigned>(section_length);
+    packet->transport_stream_id      = static_cast<unsigned>((buffer[3] << 8) | buffer[4]);
+    packet->reserved_2               = buffer[5] >> 6;
+    packet->version_number           = (buffer[5] >> 1) & 0x1F;
+    packet->current_next_indicator   = buffer[5] & 0x01;
+    packet->section_number           = buffer[6];
+    packet->last_section_number      = buffer[7];
 
-    packet->table_id                    = buffer[0];
-    packet->section_syntax_indicator    = buffer[1] >> 7;
-    packet->zero                        = (buffer[1] >> 6) & 0x1;
+    packet->CRC_32 = (static_cast<uint32_t>(buffer[total_len - 4]) << 24) |
+                     (static_cast<uint32_t>(buffer[total_len - 3]) << 16) |
+                     (static_cast<uint32_t>(buffer[total_len - 2]) << 8) |
+                     (static_cast<uint32_t>(buffer[total_len - 1]));
 
-    // PAT表的table_id必须为0，section_syntax_indicator必须为1，zero必须为0
-    if(packet->table_id != 0 || packet->section_syntax_indicator != 1 || packet->zero != 0){
-        return nullptr;
-    }
-
-    packet->reserved_1                  = (buffer[1] >> 4) & 0x3;
-    packet->section_length              = ((buffer[1] & 0x0F) << 8) | buffer[2];
-
-    // 缓冲区长度检查：section_length + 3（table_id等3字节）
-    int total_len = 3 + packet->section_length;
-    if(buffer_length < total_len || packet->section_length < 9){
-        return nullptr;
-    }
-
-    packet->transport_stream_id         = (buffer[3] << 8) | buffer[4];
-    packet->reserved_2                  = buffer[5] >> 6;
-    packet->version_number              = (buffer[5] >> 1) & 0x1F;
-    packet->current_next_indicator      = buffer[5] & 0x01;
-    packet->section_number              = buffer[6];
-    packet->last_section_number         = buffer[7];
-
-    // CRC在section末尾4字节
-    packet->CRC_32 = (buffer[total_len - 4] & 0xFF) << 24 |
-                     (buffer[total_len - 3] & 0xFF) << 16 |
-                     (buffer[total_len - 2] & 0xFF) << 8 |
-                     (buffer[total_len - 1] & 0xFF);
-
-    // program info从buffer[8]开始，每个program占4字节
-    // section_length - 9（除去头8字节和CRC4字节前1字节）= program信息长度
-    // 实际：section_length - 4(CRC) - 5(transport_stream_id等) = program长度
-    int program_loop_len = packet->section_length - 9;  // 4 + 5 = 9
-
+    int program_loop_len = section_length - 9;
     for (int n = 0; n + 4 <= program_loop_len; n += 4) {
-        // 防止越界访问
-        if(8 + n + 3 >= buffer_length){
+        int pos = 8 + n;
+        if (pos + 3 >= total_len - 4) {
             break;
         }
-
-        unsigned program_num = (buffer[8 + n] << 8) | buffer[8 + n + 1];
-
+        unsigned program_num = static_cast<unsigned>((buffer[pos] << 8) | buffer[pos + 1]);
         if (program_num == 0x00) {
-            // Network Information Table
-            packet->reserved_3 = buffer[8 + n + 2] >> 5;
-            packet->network_PID = ((buffer[8 + n + 2] & 0x1F) << 8) | buffer[8 + n + 3];
+            packet->reserved_3 = buffer[pos + 2] >> 5;
+            packet->network_PID = static_cast<unsigned>(((buffer[pos + 2] & 0x1F) << 8) | buffer[pos + 3]);
         } else {
-            Program PAT_program;
-            PAT_program.program_number = program_num;
-            PAT_program.reserved = buffer[8 + n + 2] >> 5;
-            PAT_program.network_program_map_PID = ((buffer[8 + n + 2] & 0x1F) << 8) | buffer[8 + n + 3];
-            packet->program.push_back(PAT_program);
+            Program pat_program;
+            pat_program.program_number = program_num;
+            pat_program.reserved = buffer[pos + 2] >> 5;
+            pat_program.network_program_map_PID = static_cast<unsigned>(((buffer[pos + 2] & 0x1F) << 8) | buffer[pos + 3]);
+            packet->program.push_back(pat_program);
         }
     }
     return packet;
 }
 
-std::unique_ptr<TsPMT> TsPMT::parsePMT(u_char* buffer, int buffer_length)
-{
-    if(buffer == nullptr || buffer_length < 12){
+std::unique_ptr<TsPMT> TsPMT::parsePMT(const uint8_t* buffer, int buffer_length) {
+    if (buffer == nullptr || buffer_length < 12) {
+        return nullptr;
+    }
+    if (buffer[0] != 0x02) {
+        return nullptr;
+    }
+    uint8_t byte1 = buffer[1];
+    uint8_t section_syntax_indicator = (byte1 >> 7) & 0x01;
+    uint8_t zero = (byte1 >> 6) & 0x01;
+    if (section_syntax_indicator != 1 || zero != 0) {
+        return nullptr;
+    }
+    int section_length = ((byte1 & 0x0F) << 8) | buffer[2];
+    int total_len = section_length + 3;
+    // PMT 的 section_length 最小为 13（9 字节固定头 + 4 字节 CRC）
+    if (section_length < 13 || total_len > buffer_length || total_len > 4096) {
+        return nullptr;
+    }
+    if ((buffer[5] & 0x01) == 0) {
+        // current_next_indicator == 0：尚未生效，忽略
+        return nullptr;
+    }
+    if (!verifyCrc32Mpeg(buffer, total_len)) {
+        return nullptr;
+    }
+
+    int program_info_length = ((buffer[10] & 0x0F) << 8) | buffer[11];
+    int stream_info_end = total_len - 4;
+    if (12 + program_info_length > stream_info_end) {
         return nullptr;
     }
 
     std::unique_ptr<TsPMT> packet(new TsPMT());
+    packet->table_id                 = buffer[0];
+    packet->section_syntax_indicator = section_syntax_indicator;
+    packet->zero                     = zero;
+    packet->reserved_1               = (byte1 >> 4) & 0x03;
+    packet->section_length           = static_cast<unsigned>(section_length);
+    packet->program_number           = static_cast<unsigned>((buffer[3] << 8) | buffer[4]);
+    packet->reserved_2               = buffer[5] >> 6;
+    packet->version_number           = (buffer[5] >> 1) & 0x1F;
+    packet->current_next_indicator   = buffer[5] & 0x01;
+    packet->section_number           = buffer[6];
+    packet->last_section_number      = buffer[7];
+    packet->reserved_3               = buffer[8] >> 5;
+    packet->PCR_PID                  = static_cast<unsigned>(((buffer[8] & 0x1F) << 8) | buffer[9]);
+    packet->reserved_4               = buffer[10] >> 4;
+    packet->program_info_length      = static_cast<unsigned>(program_info_length);
+    packet->CRC_32 = (static_cast<uint32_t>(buffer[total_len - 4]) << 24) |
+                     (static_cast<uint32_t>(buffer[total_len - 3]) << 16) |
+                     (static_cast<uint32_t>(buffer[total_len - 2]) << 8) |
+                     (static_cast<uint32_t>(buffer[total_len - 1]));
 
-    packet->table_id = buffer[0];
-    // PMT的table_id必须为0x02
-    if(packet->table_id != 0x02){
-        return nullptr;
-    }
-
-    packet->section_syntax_indicator = buffer[1] >> 7;
-    packet->zero = (buffer[1] >> 6) & 0x01;
-    packet->reserved_1 = (buffer[1] >> 4) & 0x03;
-    packet->section_length = ((buffer[1] & 0x0F) << 8) | buffer[2];
-
-    // 缓冲区长度检查
-    int total_len = packet->section_length + 3;
-    if(buffer_length < total_len || packet->section_length < 9){
-        return nullptr;
-    }
-
-    packet->program_number = (buffer[3] << 8) | buffer[4];
-    packet->reserved_2 = buffer[5] >> 6;
-    packet->version_number = (buffer[5] >> 1) & 0x1F;
-    packet->current_next_indicator = buffer[5] & 0x01;
-    packet->section_number = buffer[6];
-    packet->last_section_number = buffer[7];
-    packet->reserved_3 = buffer[8] >> 5;
-    packet->PCR_PID = ((buffer[8] & 0x1F) << 8) | buffer[9];
-
-    packet->reserved_4 = buffer[10] >> 4;
-    packet->program_info_length = ((buffer[10] & 0x0F) << 8) | buffer[11];
-
-    // 检查program_info_length是否会导致越界
-    if(12 + packet->program_info_length > buffer_length){
-        return nullptr;
-    }
-
-    // CRC在section末尾
-    packet->CRC_32 = (buffer[total_len - 4] << 24) |
-                     (buffer[total_len - 3] << 16) |
-                     (buffer[total_len - 2] << 8) |
-                     buffer[total_len - 1];
-
-    int pos = 12;
-
-    // 跳过program info descriptor
-    if (packet->program_info_length != 0){
-        pos += packet->program_info_length;
-    }
-
-    // 解析stream info，CRC占4字节在末尾
-    int stream_info_end = total_len - 4;
-
-    while (pos + 5 <= stream_info_end && pos + 5 <= buffer_length)
-    {
+    int pos = 12 + program_info_length;
+    while (pos + 5 <= stream_info_end) {
         TsPmtStream pmt_stream;
         pmt_stream.stream_type = buffer[pos];
-        packet->reserved_5 = buffer[pos + 1] >> 5;
-        pmt_stream.elementary_PID = ((buffer[pos + 1] & 0x1F) << 8) | buffer[pos + 2];
-        packet->reserved_6 = buffer[pos + 3] >> 4;
-        pmt_stream.ES_info_length = ((buffer[pos + 3] & 0x0F) << 8) | buffer[pos + 4];
-
-        // 检查ES_info_length是否会导致越界
-        if(pos + 5 + pmt_stream.ES_info_length > buffer_length){
-            break;
+        pmt_stream.elementary_PID = static_cast<unsigned>(((buffer[pos + 1] & 0x1F) << 8) | buffer[pos + 2]);
+        pmt_stream.ES_info_length = static_cast<unsigned>(((buffer[pos + 3] & 0x0F) << 8) | buffer[pos + 4]);
+        if (pos + 5 + static_cast<int>(pmt_stream.ES_info_length) > stream_info_end) {
+            return nullptr;
         }
-
-        pmt_stream.descriptor = 0x00;
-        if (pmt_stream.ES_info_length != 0 && pos + 5 <= buffer_length)
-        {
-            pmt_stream.descriptor = buffer[pos + 5];
-            for (int i = 2; i <= pmt_stream.ES_info_length && pos + 4 + i < buffer_length; i++)
-            {
-                pmt_stream.descriptor = (pmt_stream.descriptor << 8) | buffer[pos + 4 + i];
-            }
-        }
-
-        pos += 5 + pmt_stream.ES_info_length;
+        pmt_stream.descriptor.assign(buffer + pos + 5,
+                                     buffer + pos + 5 + static_cast<int>(pmt_stream.ES_info_length));
+        pos += 5 + static_cast<int>(pmt_stream.ES_info_length);
         packet->PMT_Stream.push_back(pmt_stream);
     }
-
     return packet;
 }
 
-std::unique_ptr<TsPacketHeader> TsPacketHeader::parseTsPacketHeader(u_char* buffer, int buffer_length) {
-    if(buffer == nullptr || buffer_length < 4){
-        Log::error(__FILE__, __LINE__, "Null buffer or Invalid buffer length");
-        return nullptr;
-    }
-
-    std::unique_ptr<TsPacketHeader> header(new TsPacketHeader());
-
-    header->sync_byte = buffer[0];
-    header->transport_error_indicator = (buffer[1] >> 7) & 0x01;
-    header->payload_unit_start_indicator = (buffer[1] >> 6) & 0x01;
-    header->transport_priority = (buffer[1] >> 5) & 0x01;
-    header->pid = ((buffer[1] & 0x1F) << 8) | buffer[2];
-    header->transport_scrambling_control = (buffer[3] >> 6) & 0x03;
-    header->adaption_field_control = (buffer[3] >> 4) & 0x03;
-    header->continuity_counter = buffer[3] & 0x0F;
-
-    return header;
-}
-
-void TsPacketHeader::writeTsPacketHeaderToChar(const TsPacketHeader* header, char* buffer){
-    buffer[0] = (char)(header->sync_byte & 0xFF);
-    buffer[1] = (char)(
-        ((header->transport_error_indicator & 0x1) << 7) |
-        ((header->payload_unit_start_indicator & 0x1) << 6) |
-        ((header->transport_priority & 0x1) << 5) |
-        ((header->pid >> 8) & 0x1F)
-    );
-    buffer[2] = (char)(header->pid & 0xFF);
-    buffer[3] = (char)(
-        ((header->transport_scrambling_control & 0x3) << 6) |
-        ((header->adaption_field_control & 0x3) << 4) |
-        (header->continuity_counter & 0xF)
-    );
-}
-
-std::unique_ptr<OptionalPesHeader> OptionalPesHeader::parseOptionalPesHeader(u_char* buffer, int buffer_length) {
-    // 检查输入缓冲区长度是否足够
-    if(buffer == nullptr ||  buffer_length < 3){
-        Log::error(__FILE__, __LINE__, "Null buffer or Optional Pes header out of buffer length");
-        return nullptr;
-    }
-
-    // 创建OptionalPesHeader结构体对象
-    std::unique_ptr<OptionalPesHeader> header(new OptionalPesHeader());
-
-    // 从缓冲区中读取字节并映射到结构体的字段中
-    u_char byte = buffer[0];
-    header->marker_bits = (byte >> 6) & 0x03;
-    header->scrambling_control = (byte >> 4) & 0x03;
-    header->priority = (byte >> 3) & 0x01;
-    header->data_alignment_indicator = (byte >> 2) & 0x01;
-    header->copyright = (byte >> 1) & 0x01;
-    header->original_or_copy = byte & 0x01;
-
-    byte = buffer[1];
-    header->pts_dts_indicator = (byte >> 6) & 0x03;
-    header->escr_flag = (byte >> 5) & 0x01;
-    header->escr_rate_flag = (byte >> 4) & 0x01;
-    header->dsm_trick_mode_flag = (byte >> 3) & 0x01;
-    header->additional_copy_info_flag = (byte >> 2) & 0x01;
-    header->crc_flag = (byte >> 1) & 0x01;
-    header->extension_flag = byte & 0x01;
-
-    header->pes_header_length = buffer[2];
-
-    return header;
-}
-
 /*------------------------------- Working Func -------------------------------*/
-// 构造函数，接收 unique_ptr 转移所有权
-ModTsFile::ModTsFile(std::unique_ptr<TaskParam> task_param){
-    // 获取所有参数
+ModTsFile::ModTsFile(std::unique_ptr<TaskParam> task_param)
+    : be_started_(false), be_success_(false), finished_(false), stop_requested_(false),
+      has_start_pts_(false), start_pts_(0), cur_pts_(0), cur_time_(0.0),
+      start_time_(-1.0), end_time_(-1.0), rng_(0) {
+    std::memset(buffer, 0, sizeof(buffer));
     task_param_ = std::move(task_param);
-
-    be_started_ = false;
-    be_success_ = false;
-
-    // 线程相关
-    thread_be_running_ = false;
-    statu_ = ModTsFileStatus::Stop;
-
-    // 时间相关，当前pts
-    start_pts_ = 0;
-    cur_pts_ = 0;
-
-    start_time_ = -1;
-    end_time_ = -1;
-
-    // ts文件的参数（unique_ptr 自动初始化为 nullptr）
-    pat_ = nullptr;
-    pmt_pair_list_.clear();
-
-    // 重新整理传入的task_param列表
     arrangeParamList();
-};
+}
 
-// 析构函数
-ModTsFile::~ModTsFile(){
+ModTsFile::~ModTsFile() {
     Stop();
-    // unique_ptr 自动管理内存，无需手动清理
-};
+}
 
-// 启动任务
-bool ModTsFile::Start(){
-    if(be_started_){
-        std::cerr << "TaskParam starting..." << std::endl;
+bool ModTsFile::Start() {
+    if (be_started_.load(std::memory_order_acquire)) {
+        Log::error(__FILE__, __LINE__, "Task is already started.");
+        return false;
+    }
+    if (task_param_ == nullptr) {
+        Log::error(__FILE__, __LINE__, "Task parameter is null.");
         return false;
     }
 
     // 开启输入文件（只读模式）
-    file_in_.open(task_param_->input_file.c_str(), std::ios_base::in);
-    if(!file_in_.is_open()){
-        std::cerr << "Failed to open the input file: " << task_param_->input_file << std::endl;
+    file_in_.open(task_param_->input_file.c_str(), std::ios_base::in | std::ios_base::binary);
+    if (!file_in_.is_open()) {
+        Log::error(__FILE__, __LINE__, "Failed to open the input file: %s", task_param_->input_file.c_str());
         return false;
     }
 
     // 开启输出文件
-    file_out_.open(task_param_->output_file.c_str(), std::ios_base::out);
-    if(!file_out_.is_open()){
-        std::cerr << "Failed to open the output file: " << task_param_->output_file << std::endl;
+    file_out_.open(task_param_->output_file.c_str(), std::ios_base::out | std::ios_base::binary | std::ios_base::trunc);
+    if (!file_out_.is_open()) {
+        Log::error(__FILE__, __LINE__, "Failed to open the output file: %s", task_param_->output_file.c_str());
         file_in_.close();
         return false;
     }
 
+    // 重置所有运行时状态，支持 Stop 后再次 Start
+    be_success_.store(false, std::memory_order_release);
+    finished_.store(false, std::memory_order_release);
+    stop_requested_.store(false, std::memory_order_release);
 
-    // 生成随机数种子
-    std::srand(static_cast<unsigned int>(std::time(nullptr)));
+    has_start_pts_ = false;
+    start_pts_ = 0;
+    cur_pts_ = 0;
+    cur_time_ = 0.0;
+    if (cut_param_ != nullptr) {
+        start_time_ = cut_param_->start_sec;
+        end_time_ = cut_param_->end_sec;
+    } else {
+        start_time_ = -1.0;
+        end_time_ = -1.0;
+    }
+    pat_.reset();
+    pmt_pair_list_.clear();
+    psi_buffers_.clear();
+    psi_parse_warned_.clear();
+    cc_shift_.clear();
 
-    // 启动线程
-    thread_be_running_ = true;
-    parsing_thread_ = std::thread(&ModTsFile::doParsing, this);
+    get_packet_cnt = 0;
+    write_packet_cnt = 0;
+    repeated_pack_cnt = 0;
+    lossed_pack_cnt = 0;
+    cut_skipped_cnt = 0;
+    pat_packet_cnt = 0;
+    pmt_packet_cnt = 0;
+    audio_pack_cnt = 0;
+    video_pack_cnt = 0;
+    unknown_packet_cnt = 0;
+    null_pid_packet_cnt = 0;
+    adaptation_only_cnt = 0;
+    scrambled_pack_cnt = 0;
+    null_pack_cnt = 0;
 
-    be_started_ = true;
-    Log::info(__FILE__, __LINE__, "Success to start a thread");
-    return true;
-};
+    // 每个任务独立的随机数种子
+    std::random_device rd;
+    uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    seed ^= static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    seed ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
+    rng_.seed(static_cast<std::mt19937::result_type>(seed));
 
-// 停止任务
-void ModTsFile::Stop(){
-    // 如果没有开启，输出错误
-    if(be_started_ == false){
-        Log::debug(__FILE__, __LINE__, "Being Stopped, don't stop again");
-        return;
+    try {
+        parsing_thread_ = std::thread(&ModTsFile::doParsing, this);
+    } catch (const std::system_error& e) {
+        Log::error(__FILE__, __LINE__, "Failed to start parsing thread: %s", e.what());
+        if (file_out_.is_open()) file_out_.close();
+        if (file_in_.is_open()) file_in_.close();
+        return false;
     }
 
-    // 关闭线程
-    Log::debug(__FILE__, __LINE__, "Trying to stop the thread");
-    if(parsing_thread_.joinable()){
-        thread_be_running_ = false;
+    be_started_.store(true, std::memory_order_release);
+    Log::debug(__FILE__, __LINE__, "Started task thread for %s", task_param_->output_file.c_str());
+    return true;
+}
+
+void ModTsFile::Stop() {
+    if (parsing_thread_.joinable()) {
+        stop_requested_.store(true, std::memory_order_release);
         parsing_thread_.join();
     }
 
-    // 关闭输出文件
-    if(file_out_.is_open()){
+    if (file_out_.is_open()) {
         file_out_.close();
     }
-
-    // 关闭输入文件
-    if(file_in_.is_open()){
+    if (file_in_.is_open()) {
         file_in_.close();
     }
+    be_started_.store(false, std::memory_order_release);
+    Log::debug(__FILE__, __LINE__, "Stopped task thread");
+}
 
-    be_started_ = false;
-    Log::debug(__FILE__, __LINE__, "Success to stop it");
-    return;
-};
+bool ModTsFile::Finished() const {
+    return finished_.load(std::memory_order_acquire);
+}
 
-// 重新整理paramlist 到各自的list中（使用 move 转移所有权）
-bool ModTsFile::arrangeParamList(){
-    if(task_param_ == nullptr)
+bool ModTsFile::Success() const {
+    return be_success_.load(std::memory_order_acquire);
+}
+
+bool ModTsFile::arrangeParamList() {
+    if (task_param_ == nullptr) {
         return false;
+    }
     // cut_param_:          cut
-    // pts_pattern_list_：  add、minus、sin、pulse\mult、div
-    // loss_repeat_list_：  loss、repeate
-    // ts_err_list_：       others
+    // pts_pattern_list_:   add、minus、sin、pulse、mult
+    // loss_repeat_list_:   loss、repeate、pat_delete、pmt_delete
+    // ts_err_list_:        null
 
-    // 从 task_param_ 的 vector 中取出并转移到各自的列表
-    std::vector<std::unique_ptr<FuncPattern>> remaining;
-    for(auto& func : task_param_->func_pattern){
-        switch (func->pts_func)
-        {
+    for (auto& func : task_param_->func_pattern) {
+        if (func == nullptr) {
+            continue;
+        }
+        switch (func->pts_func) {
         case PtsFunc::cut:
-            cut_param_ = std::move(func);
-            start_time_ = cut_param_->start_sec;
-            end_time_ = cut_param_->end_sec;
+            if (cut_param_ == nullptr) {
+                cut_param_ = std::move(func);
+                start_time_ = cut_param_->start_sec;
+                end_time_ = cut_param_->end_sec;
+            } else {
+                Log::warning(__FILE__, __LINE__, "Multiple cut patterns found, only the first one is used.");
+            }
             break;
         case PtsFunc::add:
         case PtsFunc::minus:
@@ -363,751 +395,651 @@ bool ModTsFile::arrangeParamList(){
             break;
         case PtsFunc::others:
         default:
-            // 其他情况保留（会被自动清理）
             break;
         }
     }
-    // 清空原列表
     task_param_->func_pattern.clear();
     return true;
 }
 
-// 清理list的逻辑（unique_ptr 自动管理）
-bool ModTsFile::clearParamList(){
-    // unique_ptr 自动管理内存，只需清空列表
-    cut_param_.reset();
-    pts_pattern_list_.clear();
-    loss_repeat_list_.clear();
-    ts_err_list_.clear();
-    task_param_->func_pattern.clear();
-    return true;
-}
-
-// 解析线程
-void ModTsFile::doParsing(){
-    // 初始化
-    thread_be_running_ = true;
-    if(!threadInit()){
-        thread_be_running_ = false;
-        std::cerr << "Failed to init the parsing thread" << std::endl;
+void ModTsFile::doParsing() {
+    ModTsFileStatus statu = ModTsFileStatus::Running;
+    while (statu != ModTsFileStatus::Stop && statu != ModTsFileStatus::Err) {
+        if (stop_requested_.load(std::memory_order_acquire)) {
+            statu = ModTsFileStatus::Stop;
+            break;
+        }
+        statu = threadRunning();
     }
 
-    // 线程运行
-    statu_ = ModTsFileStatus::Running;
-    while(statu_ != ModTsFileStatus::Stop){
-        std::lock_guard<std::mutex> locker(thread_mut);
-        switch (statu_)
-        {
-        case ModTsFileStatus::Running:
-            statu_ = threadRunning();
-            break;
-        case ModTsFileStatus::Err:
-            statu_ = ModTsFileStatus::Stop;
-            break;
-        default:
-            statu_ = ModTsFileStatus::Stop;
-            break;
+    threadDeinit();
+    be_success_.store(statu != ModTsFileStatus::Err, std::memory_order_release);
+    finished_.store(true, std::memory_order_release);
+    Log::debug(__FILE__, __LINE__, "Exit the parsing thread");
+}
+
+void ModTsFile::threadDeinit() {
+    Log::info(__FILE__, __LINE__, "get ts cnt: %" PRId64, static_cast<int64_t>(get_packet_cnt));
+    Log::info(__FILE__, __LINE__, "write ts cnt: %" PRId64, static_cast<int64_t>(write_packet_cnt));
+    Log::info(__FILE__, __LINE__, "repeated pack cnt: %" PRId64 ", lossed pack cnt: %" PRId64 ", cut skipped pack cnt: %" PRId64,
+              static_cast<int64_t>(repeated_pack_cnt), static_cast<int64_t>(lossed_pack_cnt),
+              static_cast<int64_t>(cut_skipped_cnt));
+    Log::info(__FILE__, __LINE__, "pat packet cnt: %" PRId64 ", pmt packet cnt: %" PRId64,
+              static_cast<int64_t>(pat_packet_cnt), static_cast<int64_t>(pmt_packet_cnt));
+    Log::info(__FILE__, __LINE__, "audio packet cnt: %" PRId64 ", video packet cnt: %" PRId64,
+              static_cast<int64_t>(audio_pack_cnt), static_cast<int64_t>(video_pack_cnt));
+    Log::info(__FILE__, __LINE__, "null pack written: %" PRId64, static_cast<int64_t>(null_pack_cnt));
+    Log::info(__FILE__, __LINE__, "unknown packet cnt: %" PRId64 ", null pid packet cnt: %" PRId64
+              ", adaptation only cnt: %" PRId64 ", scrambled cnt: %" PRId64,
+              static_cast<int64_t>(unknown_packet_cnt), static_cast<int64_t>(null_pid_packet_cnt),
+              static_cast<int64_t>(adaptation_only_cnt), static_cast<int64_t>(scrambled_pack_cnt));
+    if (!file_out_) {
+        Log::error(__FILE__, __LINE__, "Output stream is in a failed state.");
+    }
+}
+
+// 从 PSI 负载中提取完成的 section（支持 pointer_field 与跨包重组）
+std::vector<std::vector<uint8_t>> ModTsFile::extractPsiSections(int pid, int payload_start, bool pusi) {
+    std::vector<std::vector<uint8_t>> sections;
+    if (payload_start < 0 || payload_start >= TS_PACKET_LENGTH) {
+        return sections;
+    }
+
+    std::vector<uint8_t>& buf = psi_buffers_[pid];
+
+    auto tryComplete = [&]() {
+        if (buf.size() < 3) {
+            return;
+        }
+        int section_length = ((buf[1] & 0x0F) << 8) | buf[2];
+        int total_len = 3 + section_length;
+        if (total_len < 4 || total_len > 4093) {
+            buf.clear();
+            return;
+        }
+        if (buf.size() >= static_cast<size_t>(total_len)) {
+            sections.emplace_back(buf.begin(), buf.begin() + total_len);
+            // 同一个 TS 包内剩余的字节是填充或下一段（暂不处理），直接清空当前 section 缓冲
+            buf.clear();
         }
     };
 
+    auto checkBufferCap = [&]() {
+        if (buf.size() > 8192) {
+            Log::warning(__FILE__, __LINE__, "PSI reassembly buffer overflow on PID %d, dropped", pid);
+            buf.clear();
+        }
+    };
 
-    // 清理数据
-    threadDeinit();
-    be_success_ = true;
-    thread_be_running_ = false;
-    Log::debug(__FILE__, __LINE__, "Exit the parsing thread");
-};
-
-// 初始化
-bool ModTsFile::threadInit(){
-    return true;
-};
-
-// 清理
-void ModTsFile::threadDeinit(){
-    Log::info(__FILE__, __LINE__, "get ts cnt: %d", get_packet_cnt);
-    Log::info(__FILE__, __LINE__, "write ts cnt: %d", write_packet_cnt);
-
-    Log::info(__FILE__, __LINE__, "pat packet cnt: %d", pat_packet_cnt);
-    Log::info(__FILE__, __LINE__, "pmt packet cnt: %d", pmt_packet_cnt);
-    Log::info(__FILE__, __LINE__, "audio packet cnt: %d", audio_pack_cnt);
-    Log::info(__FILE__, __LINE__, "video packet cnt: %d", video_pack_cnt);
-
-    Log::info(__FILE__, __LINE__, "unknown packet cnt: %d", unknown_packet_cnt);
-
-    return;
+    if (pusi) {
+        int pointer = buffer[payload_start];
+        int new_start = payload_start + 1 + pointer;
+        if (new_start > TS_PACKET_LENGTH) {
+            Log::warning(__FILE__, __LINE__, "Invalid PSI pointer_field %d on PID %d", pointer, pid);
+            buf.clear();
+            return sections;
+        }
+        // pointer_field 之前是上一个 section 的尾部
+        if (!buf.empty() && new_start > payload_start + 1) {
+            buf.insert(buf.end(), buffer + payload_start + 1, buffer + new_start);
+            checkBufferCap();
+            if (!buf.empty()) {
+                tryComplete();
+            }
+        }
+        if (buf.empty()) {
+            buf.assign(buffer + new_start, buffer + TS_PACKET_LENGTH);
+        } else {
+            // 上一个 section 尚未完整（异常情况），丢弃后以新 section 为准
+            buf.assign(buffer + new_start, buffer + TS_PACKET_LENGTH);
+        }
+        if (!buf.empty()) {
+            tryComplete();
+        }
+    } else {
+        if (buf.empty()) {
+            // 没有起始的续包，忽略
+            return sections;
+        }
+        buf.insert(buf.end(), buffer + payload_start, buffer + TS_PACKET_LENGTH);
+        checkBufferCap();
+        if (!buf.empty()) {
+            tryComplete();
+        }
+    }
+    return sections;
 }
 
-// 线程工作单元
-ModTsFileStatus ModTsFile::threadRunning(){
-    int loss_repeat_ans = 0;        // 判断是否增删文件
+ModTsFileStatus ModTsFile::processPayloadPacket(Media media_type, int pid, int payload_pos,
+                                                bool pusi, int& loss_repeat_ans) {
+    std::pair<unsigned, unsigned> pts_pair(0, 0);
+    if (pusi) {
+        pts_pair = findPtsfromPes(&buffer[payload_pos], TS_PACKET_LENGTH - payload_pos);
+    }
+
+    int64_t final_pts_change = 0;
+    bool have_pts = false;
+    bool have_dts = false;
+    int pts_pos = 0;
+    int dts_pos = 0;
+
+    if (pts_pair.first != 0) {
+        int pos = payload_pos + static_cast<int>(pts_pair.first);
+        if (pos + 5 <= TS_PACKET_LENGTH) {
+            have_pts = true;
+            pts_pos = pos;
+        }
+    }
+    if (pts_pair.second != 0) {
+        int pos = payload_pos + static_cast<int>(pts_pair.second);
+        if (pos + 5 <= TS_PACKET_LENGTH) {
+            have_dts = true;
+            dts_pos = pos;
+        }
+    }
+
+    if (have_pts) {
+        uint64_t pts = combinePts(&buffer[pts_pos]);
+        if (!has_start_pts_) {
+            start_pts_ = pts;
+            has_start_pts_ = true;
+            Log::debug(__FILE__, __LINE__, "Start pts set to %" PRIu64 " for %s pid %d",
+                       start_pts_, mediaName(media_type), pid);
+        }
+        cur_pts_ = pts;
+        cur_time_ = getTimeDiff(start_pts_, cur_pts_);
+
+        Log::debug(__FILE__, __LINE__, "Cur %s pid %d time: %.3f, pts: %" PRIu64 ", dts: %d",
+                   mediaName(media_type), pid, cur_time_, cur_pts_, have_dts ? 1 : 0);
+
+        // cut 终点：时间到达/超过 end_sec 后停止（保留 [start, end)）
+        if (end_time_ >= 0 && cur_time_ >= end_time_) {
+            Log::info(__FILE__, __LINE__, "Over time at %.3f (end %.3f), stop", cur_time_, end_time_);
+            return ModTsFileStatus::Stop;
+        }
+
+        int64_t pts_change = getPtsChange(media_type, pid, cur_pts_);
+        if (pts_change != 0) {
+            uint8_t prefix_bits = have_dts ? 0x3 : 0x2;
+            if (changePTS(&buffer[pts_pos], TS_PACKET_LENGTH - pts_pos, pts_change, prefix_bits)) {
+                final_pts_change = pts_change;
+                Log::debug(__FILE__, __LINE__, "Change pts at %.3f for %s pid %d, add %" PRId64,
+                           cur_time_, mediaName(media_type), pid, pts_change);
+            }
+        }
+    }
+
+    if (have_dts) {
+        if (final_pts_change != 0) {
+            changeDTS(&buffer[dts_pos], TS_PACKET_LENGTH - dts_pos, final_pts_change);
+        }
+    }
+
+    // 如果需要替换为空包
+    if (shouldFillWithNull(media_type, pid)) {
+        Log::debug(__FILE__, __LINE__, "Fill with a null pack for %s pid %d", mediaName(media_type), pid);
+        writeNullPack(reinterpret_cast<char*>(buffer), TS_PACKET_LENGTH);
+    }
+
+    // 对时间进行更新后再决定对本包的处理
+    loss_repeat_ans = shouldDeleteThisPack(media_type, pid);
+    return ModTsFileStatus::Running;
+}
+
+ModTsFileStatus ModTsFile::threadRunning() {
+    int loss_repeat_ans = 0;        // 判断是否增删包
     int cur_position = 0;           // 当前包处理位置
 
-    // 获取文件
-    if(file_in_.eof()){
-        Log::info(__FILE__, __LINE__, "Success to reach the end of file, get %d ts packet", get_packet_cnt);
+    if (!file_in_.read(reinterpret_cast<char*>(buffer), TS_PACKET_LENGTH)) {
+        std::streamsize got = file_in_.gcount();
+        if (got == 0) {
+            Log::info(__FILE__, __LINE__, "Success to reach the end of file, get %" PRId64 " ts packets",
+                      static_cast<int64_t>(get_packet_cnt));
+        } else {
+            Log::warning(__FILE__, __LINE__, "Trailing incomplete packet (%" PRId64 " bytes) ignored at EOF",
+                          static_cast<int64_t>(got));
+        }
         return ModTsFileStatus::Stop;
     }
-    file_in_.read((char*)buffer, TS_PACKET_LENGTH);
-    get_packet_cnt++;   // 计算当前读入的ts_packet数量
+    // 只有完整读入一个包才计数
+    get_packet_cnt++;
 
-    // 检查读取是否成功
-    if(file_in_.gcount() != TS_PACKET_LENGTH){
-        Log::info(__FILE__, __LINE__, "Incomplete packet read, reached end of file");
-        return ModTsFileStatus::Stop;
-    }
-
-    // 解析ts头（使用栈上对象避免内存泄漏）
+    // 解析 TS 头
     TsPacketHeader ts_header;
-    u_char* buf_ptr = buffer;
-    ts_header.sync_byte = buf_ptr[0];
-    ts_header.transport_error_indicator = (buf_ptr[1] >> 7) & 0x01;
-    ts_header.payload_unit_start_indicator = (buf_ptr[1] >> 6) & 0x01;
-    ts_header.transport_priority = (buf_ptr[1] >> 5) & 0x01;
-    ts_header.pid = ((buf_ptr[1] & 0x1F) << 8) | buf_ptr[2];
-    ts_header.transport_scrambling_control = (buf_ptr[3] >> 6) & 0x03;
-    ts_header.adaption_field_control = (buf_ptr[3] >> 4) & 0x03;
-    ts_header.continuity_counter = buf_ptr[3] & 0x0F;
+    ts_header.sync_byte = buffer[0];
+    ts_header.transport_error_indicator = (buffer[1] >> 7) & 0x01;
+    ts_header.payload_unit_start_indicator = (buffer[1] >> 6) & 0x01;
+    ts_header.transport_priority = (buffer[1] >> 5) & 0x01;
+    ts_header.pid = static_cast<unsigned>(((buffer[1] & 0x1F) << 8) | buffer[2]);
+    ts_header.transport_scrambling_control = (buffer[3] >> 6) & 0x03;
+    ts_header.adaption_field_control = (buffer[3] >> 4) & 0x03;
+    ts_header.continuity_counter = buffer[3] & 0x0F;
 
-    // 验证同步字节（必须是0x47）
-    if(ts_header.sync_byte != 0x47){
+    // 验证同步字节（必须是 0x47）
+    if (ts_header.sync_byte != 0x47) {
         Log::error(__FILE__, __LINE__, "Invalid sync byte: 0x%02X, expected 0x47", ts_header.sync_byte);
         unknown_packet_cnt++;
-        file_out_.write((const char*)buffer, TS_PACKET_LENGTH);
-        write_packet_cnt++;
-        return ModTsFileStatus::Running;  // 继续处理，可能是损坏的包
-    }
-
-    // 检查传输错误指示器
-    if(ts_header.transport_error_indicator == 1){
-        Log::debug(__FILE__, __LINE__, "Transport error indicator set, packet may be corrupted");
-    }
-
-    TsPacketHeader* ts_packet_header = &ts_header;
-    cur_position += 4;
-
-    // 跳过自适应区（需要检查cur_position是否越界）
-    if(ts_packet_header->adaption_field_control == 0x2 || ts_packet_header->adaption_field_control == 0x3){
-        int adaptation_field_length = (int)buffer[cur_position];
-        // 自适应区长度不应该超过包剩余空间
-        if(cur_position + 1 + adaptation_field_length > TS_PACKET_LENGTH){
-            Log::error(__FILE__, __LINE__, "Invalid adaptation field length: %d", adaptation_field_length);
-            unknown_packet_cnt++;
-            file_out_.write((const char*)buffer, TS_PACKET_LENGTH);
-            write_packet_cnt++;
-            return ModTsFileStatus::Running;
+        if (!writePacket(buffer)) {
+            return ModTsFileStatus::Err;
         }
-        cur_position += adaptation_field_length;
-        cur_position ++;
-    }
-    // 有负载
-    else if(ts_packet_header->adaption_field_control == 0b01){
-        cur_position += 0;
-    }
-    // 无负载（adaptation_field_control == 0x00）
-    else{
-        unknown_packet_cnt++;
-        file_out_.write((const char*)buffer, TS_PACKET_LENGTH);
-        write_packet_cnt++;
         return ModTsFileStatus::Running;
     }
 
-    // 检查负载位置是否有效
-    if(cur_position >= TS_PACKET_LENGTH){
-        Log::error(__FILE__, __LINE__, "Payload start position out of bounds: %d", cur_position);
+    if (ts_header.transport_error_indicator == 1) {
+        Log::debug(__FILE__, __LINE__, "Transport error indicator set, packet may be corrupted");
+    }
+
+    // 加扰包不解析、不修改，原样透传
+    if (ts_header.transport_scrambling_control != 0) {
+        scrambled_pack_cnt++;
+        if (!writePacket(buffer)) {
+            return ModTsFileStatus::Err;
+        }
+        return ModTsFileStatus::Running;
+    }
+
+    const unsigned afc = ts_header.adaption_field_control;
+    cur_position = 4;
+
+    if (afc == 0x0) {
+        // 保留值，无定义，原样透传
         unknown_packet_cnt++;
-        file_out_.write((const char*)buffer, TS_PACKET_LENGTH);
-        write_packet_cnt++;
+        if (!writePacket(buffer)) {
+            return ModTsFileStatus::Err;
+        }
+        return ModTsFileStatus::Running;
+    }
+    if (afc == 0x2) {
+        // 仅自适应区，没有负载：只校验长度并原样写出，不进入载荷处理
+        int adaptation_field_length = buffer[cur_position];
+        if (cur_position + 1 + adaptation_field_length > TS_PACKET_LENGTH) {
+            Log::error(__FILE__, __LINE__, "Invalid adaptation field length: %d", adaptation_field_length);
+            unknown_packet_cnt++;
+        } else {
+            adaptation_only_cnt++;
+        }
+        if (!writePacket(buffer)) {
+            return ModTsFileStatus::Err;
+        }
+        return ModTsFileStatus::Running;
+    }
+    if (afc == 0x3) {
+        int adaptation_field_length = buffer[cur_position];
+        if (cur_position + 1 + adaptation_field_length > TS_PACKET_LENGTH) {
+            Log::error(__FILE__, __LINE__, "Invalid adaptation field length: %d", adaptation_field_length);
+            unknown_packet_cnt++;
+            if (!writePacket(buffer)) {
+                return ModTsFileStatus::Err;
+            }
+            return ModTsFileStatus::Running;
+        }
+        cur_position += 1 + adaptation_field_length;
+        if (cur_position >= TS_PACKET_LENGTH) {
+            // 无实际负载（自适应区占满剩余空间）
+            adaptation_only_cnt++;
+            if (!writePacket(buffer)) {
+                return ModTsFileStatus::Err;
+            }
+            return ModTsFileStatus::Running;
+        }
+    }
+    // afc == 0x1 或 afc == 0x3 且有负载
+
+    const int pid = static_cast<int>(ts_header.pid);
+    const bool pusi = ts_header.payload_unit_start_indicator == 0b1;
+
+    // 空包 PID 0x1FFF 直接透传
+    if (pid == NULL_PID) {
+        null_pid_packet_cnt++;
+        if (!writePacket(buffer)) {
+            return ModTsFileStatus::Err;
+        }
         return ModTsFileStatus::Running;
     }
 
     // PAT 表
-    if(ts_packet_header->pid == 0){
+    if (pid == 0) {
         pat_packet_cnt++;
-        // 如果是PSI表，而且payload_unit_start_indicator为1的情况下，会有一个字节的空填充
-        if(ts_packet_header->payload_unit_start_indicator == 0b1){
-            cur_position++;
-        }
-        auto new_pat = TsPAT::parsePAT(&buffer[cur_position], TS_PACKET_LENGTH - cur_position);
-        if(new_pat != nullptr){
-            Log::debug(__FILE__, __LINE__, "Success to read a pat");
-            Log::debug(__FILE__, __LINE__, "this pat has %d programs", new_pat->program.size());
-
-            pat_ = std::move(new_pat);
-            if(pat_->program.empty()){
-                Log::debug(__FILE__, __LINE__, "pat has no program");
+        std::vector<std::vector<uint8_t>> sections = extractPsiSections(0, cur_position, pusi);
+        for (const auto& sec : sections) {
+            if (sec.size() < 8) {
+                continue;
             }
-            refreshPmtPidList();
-        }
-        else{
-            Log::error(__FILE__, __LINE__, "Failed to parse the pat table");
+            std::unique_ptr<TsPAT> new_pat = TsPAT::parsePAT(sec.data(), static_cast<int>(sec.size()));
+            if (new_pat != nullptr) {
+                Log::debug(__FILE__, __LINE__, "Success to read a pat with %zu programs", new_pat->program.size());
+                pat_ = std::move(new_pat);
+                refreshPmtPidList();
+            } else if ((sec[5] & 0x01) == 0) {
+                Log::debug(__FILE__, __LINE__, "Ignore PAT section with current_next_indicator=0");
+            } else {
+                if (psi_parse_warned_.insert(0).second) {
+                    Log::warning(__FILE__, __LINE__, "Failed to parse PAT section on PID 0 (warning shown once)");
+                }
+            }
         }
 
-        // 确认是否需要被删除
-        loss_repeat_ans = shouldDeleteThisPack(Media::all, ts_packet_header->pid);
+        // 针对 PID 0 的显式 pattern（pts/null/loss 等）
+        if (hasPidPattern(0) && shouldFillWithNull(Media::others, 0)) {
+            writeNullPack(reinterpret_cast<char*>(buffer), TS_PACKET_LENGTH);
+        }
+        loss_repeat_ans = shouldDeleteThisPack(Media::all, 0);
     }
-    // 非PAT表
-    else if(pat_ != nullptr){
-        int pid = ts_packet_header->pid;
-        // PMT表，更新PMT表
-        if(isPmtPacket(pid)){
+    else if (pat_ != nullptr) {
+        // PMT 表
+        if (isPmtPacket(pid)) {
             pmt_packet_cnt++;
-            // pmt也是PSI的一种，如果此处为start，也会填充一个空白字节
-            if(ts_packet_header->payload_unit_start_indicator == 0b1){
-                cur_position++;
-            }
-            auto cur_pmt = TsPMT::parsePMT(&buffer[cur_position], TS_PACKET_LENGTH - cur_position);
-            if(cur_pmt != nullptr){
-                if(hasPmtNodeFromList(pid)){
-                    refreshPmtNodeIntoList(pid, std::move(cur_pmt));
+            std::vector<std::vector<uint8_t>> sections = extractPsiSections(pid, cur_position, pusi);
+            for (const auto& sec : sections) {
+                if (sec.size() < 12) {
+                    continue;
                 }
-                else{
-                    pmt_pair_list_.push_back(std::make_pair(pid, std::move(cur_pmt)));
+                std::unique_ptr<TsPMT> cur_pmt = TsPMT::parsePMT(sec.data(), static_cast<int>(sec.size()));
+                if (cur_pmt != nullptr) {
+                    if (hasPmtNodeFromList(pid)) {
+                        refreshPmtNodeIntoList(pid, std::move(cur_pmt));
+                    } else {
+                        pmt_pair_list_.push_back(std::make_pair(pid, std::move(cur_pmt)));
+                    }
+                } else if ((sec[5] & 0x01) == 0) {
+                    Log::debug(__FILE__, __LINE__, "Ignore PMT section with current_next_indicator=0 on PID %d", pid);
+                } else {
+                    if (psi_parse_warned_.insert(pid).second) {
+                        Log::warning(__FILE__, __LINE__, "Failed to parse PMT section on PID %d (warning shown once)", pid);
+                    }
                 }
-            }
-            else{
-                // 没能解析出来就不管了
             }
 
-            // 查看是否删除此ts包
+            // 针对 PMT PID 的显式 pattern
+            if (hasPidPattern(pid) && shouldFillWithNull(Media::others, pid)) {
+                writeNullPack(reinterpret_cast<char*>(buffer), TS_PACKET_LENGTH);
+            }
             loss_repeat_ans = shouldDeleteThisPack(Media::all, pid);
         }
-        // audio包
-        else if(isAudioPacket(pid)){
+        // audio 包
+        else if (isAudioPacket(pid)) {
             audio_pack_cnt++;
-
-            // 获取pts时间
-            std::pair<unsigned, unsigned> pts_pair = std::pair<unsigned, unsigned>(0,0);
-            if(ts_packet_header->payload_unit_start_indicator == 0b1){
-                Log::info(__FILE__, __LINE__, "Gat a audio pes load header!");
-                pts_pair = findPtsfromPes(&buffer[cur_position], TS_PACKET_LENGTH - cur_position);
+            ModTsFileStatus status = processPayloadPacket(Media::audio, pid, cur_position, pusi, loss_repeat_ans);
+            if (status != ModTsFileStatus::Running) {
+                return status;
             }
-
-            int64_t final_pts_change = 0;
-            if(pts_pair.first != 0){
-                Log::debug(__FILE__, __LINE__, "Gat a audio pts!");
-                int position = cur_position + pts_pair.first;
-                int buffer_length = TS_PACKET_LENGTH - position;
-                if(start_pts_ == 0){
-                    start_pts_ = combinePts((char*)&buffer[position]);
-                }
-                cur_pts_ = combinePts((char*)&buffer[position]);
-                cur_time_ = getTimeDiff(start_pts_, cur_pts_);
-                Log::debug(__FILE__, __LINE__, "Cur audio time: %f, pts: ", cur_time_, cur_pts_);
-                if(end_time_ > 0 && cur_time_ > end_time_){
-                    Log::info(__FILE__, __LINE__, "Over time at %f, pts is %d end time is %d so stop", cur_time_, cur_pts_, end_time_);
-                    return ModTsFileStatus::Stop;
-                }
-
-                // 获取当前pts跳变情况
-                int64_t pts_change = getPtsChange(Media::audio, pid, cur_pts_);
-                final_pts_change += pts_change;
-
-                // 对需要进行修改pts的部分进行修改
-                if(final_pts_change != 0){
-                    changePTS(&buffer[position], buffer_length, final_pts_change);
-                    Log::info(__FILE__, __LINE__, "Change pts at %f, add %lld", cur_time_, final_pts_change);
-                }
-            }
-            if(pts_pair.second != 0){
-                int position = cur_position + pts_pair.second;
-                int buffer_length = TS_PACKET_LENGTH - position;
-                changePTS(&buffer[position], buffer_length, final_pts_change);
-            }
-
-            // 如果需要填充空包，就直接填充
-            if(shouldFillWithNull(Media::audio, pid)){
-                Log::info(__FILE__, __LINE__, "Fill with a null pack to a audio pack");
-                writeNullPack((char*)buffer, TS_PACKET_LENGTH);
-            }
-
-            // 对时间进行更新后再决定对本包的处理
-            loss_repeat_ans = shouldDeleteThisPack(Media::audio, pid);
         }
-        // 当前是video packet的情况，进行修改
-        else if(isVideoPacket(pid)){
+        // video 包
+        else if (isVideoPacket(pid)) {
             video_pack_cnt++;
-
-            std::pair<unsigned, unsigned> pts_pair = std::pair<unsigned, unsigned>(0,0);
-            if(ts_packet_header->payload_unit_start_indicator == 0b1){
-                Log::info(__FILE__, __LINE__, "Gat a video pes load header!");
-                pts_pair = findPtsfromPes(&buffer[cur_position], TS_PACKET_LENGTH - cur_position);
+            ModTsFileStatus status = processPayloadPacket(Media::video, pid, cur_position, pusi, loss_repeat_ans);
+            if (status != ModTsFileStatus::Running) {
+                return status;
             }
-
-            int64_t final_pts_change = 0;
-            if(pts_pair.first != 0){
-                Log::debug(__FILE__, __LINE__, "Gat a video pts!");
-                int position = cur_position + pts_pair.first;
-                int buffer_length = TS_PACKET_LENGTH - position;
-                if(start_pts_ == 0){
-                    start_pts_ = combinePts((char*)&buffer[position]);
-                }
-                cur_pts_ = combinePts((char*)&buffer[position]);
-                cur_time_ = getTimeDiff(start_pts_, cur_pts_);
-
-                Log::debug(__FILE__, __LINE__, "Cur video time: %f, pts: ", cur_time_, cur_pts_);
-                if(end_time_ > 0 && cur_time_ > end_time_){
-                    Log::info(__FILE__, __LINE__, "Over time at %f, pts is %d end time is %d so stop", cur_time_, cur_pts_, end_time_);
-                    return ModTsFileStatus::Stop;
-                }
-
-                // 获取当前pts跳变情况
-                int64_t pts_change = getPtsChange(Media::video, pid, cur_pts_);
-                if(pts_change != 0){
-                    final_pts_change += pts_change;
-                }
-
-
-                // 如果不为0再进行修改
-                if(final_pts_change != 0){
-                    changePTS(&buffer[position], buffer_length, final_pts_change);
-                    Log::info(__FILE__, __LINE__, "Change pts at %f, add %lld", cur_time_, final_pts_change);
-                }
-            }
-            if(pts_pair.second != 0){
-                Log::debug(__FILE__, __LINE__, "Gat a video dts!");
-                int position = cur_position + pts_pair.second;
-                int buffer_length = TS_PACKET_LENGTH - position;
-                changePTS(&buffer[position], buffer_length, final_pts_change);
-            }
-
-            // 如果需要填充空包，就直接填充
-            if(shouldFillWithNull(Media::video, pid)){
-                Log::info(__FILE__, __LINE__, "Fill with a null pack to a video pack");
-                writeNullPack((char*)buffer, TS_PACKET_LENGTH);
-            }
-
-            // 对时间进行更新后再决定对本包的处理
-            loss_repeat_ans = shouldDeleteThisPack(Media::video, pid);
         }
-        // PID 直接匹配模式：检查是否有 pattern 指定了该 PID
-        else if(hasPidPattern(pid)){
-            // 获取pts时间
-            std::pair<unsigned, unsigned> pts_pair = std::pair<unsigned, unsigned>(0,0);
-            if(ts_packet_header->payload_unit_start_indicator == 0b1){
-                pts_pair = findPtsfromPes(&buffer[cur_position], TS_PACKET_LENGTH - cur_position);
+        // PID 直接匹配模式
+        else if (hasPidPattern(pid)) {
+            ModTsFileStatus status = processPayloadPacket(Media::others, pid, cur_position, pusi, loss_repeat_ans);
+            if (status != ModTsFileStatus::Running) {
+                return status;
             }
-
-            int64_t final_pts_change = 0;
-            if(pts_pair.first != 0){
-                int position = cur_position + pts_pair.first;
-                int buffer_length = TS_PACKET_LENGTH - position;
-                if(start_pts_ == 0){
-                    start_pts_ = combinePts((char*)&buffer[position]);
-                }
-                cur_pts_ = combinePts((char*)&buffer[position]);
-                cur_time_ = getTimeDiff(start_pts_, cur_pts_);
-
-                Log::debug(__FILE__, __LINE__, "PID %d packet time: %f, pts: %llu", pid, cur_time_, cur_pts_);
-                if(end_time_ > 0 && cur_time_ > end_time_){
-                    Log::info(__FILE__, __LINE__, "Over time at %f, stop", cur_time_);
-                    return ModTsFileStatus::Stop;
-                }
-
-                // 获取当前pts跳变情况（使用 Media::others 因为 PID 模式不关心 media 类型）
-                int64_t pts_change = getPtsChange(Media::others, pid, cur_pts_);
-                final_pts_change += pts_change;
-
-                // 对需要进行修改pts的部分进行修改
-                if(final_pts_change != 0){
-                    changePTS(&buffer[position], buffer_length, final_pts_change);
-                    Log::info(__FILE__, __LINE__, "Change pts at %f for PID %d, add %lld", cur_time_, pid, final_pts_change);
-                }
-            }
-            if(pts_pair.second != 0){
-                int position = cur_position + pts_pair.second;
-                int buffer_length = TS_PACKET_LENGTH - position;
-                changeDTS(&buffer[position], buffer_length, final_pts_change);
-            }
-
-            // 如果需要填充空包
-            if(shouldFillWithNull(Media::others, pid)){
-                Log::info(__FILE__, __LINE__, "Fill with null pack for PID %d", pid);
-                writeNullPack((char*)buffer, TS_PACKET_LENGTH);
-            }
-
-            // 决定对本包的处理（loss/repeate）
-            loss_repeat_ans = shouldDeleteThisPack(Media::others, pid);
         }
-        else{
+        else {
             unknown_packet_cnt++;
         }
     }
-    // 未解析出pat表，但如果有 PID pattern，仍然可以处理
-    else if(hasPidPattern(ts_packet_header->pid)){
-        int pid = ts_packet_header->pid;
-
-        // 获取pts时间
-        std::pair<unsigned, unsigned> pts_pair = std::pair<unsigned, unsigned>(0,0);
-        if(ts_packet_header->payload_unit_start_indicator == 0b1){
-            pts_pair = findPtsfromPes(&buffer[cur_position], TS_PACKET_LENGTH - cur_position);
+    // 未解析出 PAT，但如果有 PID pattern，仍然可以处理
+    else if (hasPidPattern(pid)) {
+        ModTsFileStatus status = processPayloadPacket(Media::others, pid, cur_position, pusi, loss_repeat_ans);
+        if (status != ModTsFileStatus::Running) {
+            return status;
         }
-
-        int64_t final_pts_change = 0;
-        if(pts_pair.first != 0){
-            int position = cur_position + pts_pair.first;
-            int buffer_length = TS_PACKET_LENGTH - position;
-            if(start_pts_ == 0){
-                start_pts_ = combinePts((char*)&buffer[position]);
-            }
-            cur_pts_ = combinePts((char*)&buffer[position]);
-            cur_time_ = getTimeDiff(start_pts_, cur_pts_);
-
-            Log::debug(__FILE__, __LINE__, "PID %d packet time: %f (no PAT), pts: %llu", pid, cur_time_, cur_pts_);
-            if(end_time_ > 0 && cur_time_ > end_time_){
-                Log::info(__FILE__, __LINE__, "Over time at %f, stop", cur_time_);
-                return ModTsFileStatus::Stop;
-            }
-
-            int64_t pts_change = getPtsChange(Media::others, pid, cur_pts_);
-            final_pts_change += pts_change;
-
-            if(final_pts_change != 0){
-                changePTS(&buffer[position], buffer_length, final_pts_change);
-                Log::info(__FILE__, __LINE__, "Change pts at %f for PID %d, add %lld", cur_time_, pid, final_pts_change);
-            }
-        }
-        if(pts_pair.second != 0){
-            int position = cur_position + pts_pair.second;
-            int buffer_length = TS_PACKET_LENGTH - position;
-            changeDTS(&buffer[position], buffer_length, final_pts_change);
-        }
-
-        if(shouldFillWithNull(Media::others, pid)){
-            Log::info(__FILE__, __LINE__, "Fill with null pack for PID %d", pid);
-            writeNullPack((char*)buffer, TS_PACKET_LENGTH);
-        }
-
-        loss_repeat_ans = shouldDeleteThisPack(Media::others, pid);
     }
-    // 未解析出pat表，无法进行，直接跳过
-    else{
-        Log::error(__FILE__, __LINE__, "No pat now!");
+    else {
+        Log::debug(__FILE__, __LINE__, "No PAT available yet, packet on PID %d passed through", pid);
         unknown_packet_cnt++;
     }
 
-    if(loss_repeat_ans > 0){
-        Log::info(__FILE__, __LINE__, "Repeate a ts pack at time: %f, pts: %d", cur_time_, cur_pts_);
+    // cut 起点：丢弃 start_sec 之前的数据包（只保留 [start, end)）
+    if (start_time_ > 0 && cur_time_ < start_time_) {
+        cut_skipped_cnt++;
+        return ModTsFileStatus::Running;
+    }
+
+    if (loss_repeat_ans > 0) {
         repeated_pack_cnt++;
+        Log::debug(__FILE__, __LINE__, "Repeat a ts pack at time %.3f, pid %d", cur_time_, pid);
 
-        // 写入原始包
-        file_out_.write((const char*)buffer, TS_PACKET_LENGTH);
+        // 写入原始包（写入时应用该 PID 当前的 CC 偏移）
+        if (!writePacket(buffer)) {
+            return ModTsFileStatus::Err;
+        }
 
-        // 创建重复包，并更新连续计数器（+1）
-        u_char repeat_buffer[TS_PACKET_LENGTH];
-        memcpy(repeat_buffer, buffer, TS_PACKET_LENGTH);
-
-        // 更新连续计数器（4位，范围0-15）
-        u_char cc = (buffer[3] & 0x0F);
-        cc = (cc + 1) & 0x0F;  // 循环计数
-        repeat_buffer[3] = (repeat_buffer[3] & 0xF0) | cc;
-
-        file_out_.write((const char*)repeat_buffer, TS_PACKET_LENGTH);
-        write_packet_cnt +=2;
+        // 创建重复包，连续计数器 +1
+        uint8_t repeat_buffer[TS_PACKET_LENGTH];
+        std::memcpy(repeat_buffer, buffer, TS_PACKET_LENGTH);
+        uint8_t cc = static_cast<uint8_t>(repeat_buffer[3] & 0x0F);
+        cc = static_cast<uint8_t>((cc + 1) & 0x0F);
+        repeat_buffer[3] = static_cast<uint8_t>((repeat_buffer[3] & 0xF0) | cc);
+        if (!writeOutput(repeat_buffer)) {
+            return ModTsFileStatus::Err;
+        }
+        // 后续同 PID 原始包的 CC 需要持续 +1（模 16）
+        if (pid != NULL_PID) {
+            int shift = cc_shift_[pid];
+            cc_shift_[pid] = (shift + 1) & 0x0F;
+        }
         return ModTsFileStatus::Running;
     }
-    else if(loss_repeat_ans < 0){
+    else if (loss_repeat_ans < 0) {
         lossed_pack_cnt++;
-        Log::info(__FILE__, __LINE__, "Delete a ts pack at time: %f, pts: %d", cur_time_, cur_pts_);
+        Log::debug(__FILE__, __LINE__, "Delete a ts pack at time %.3f, pid %d", cur_time_, pid);
         return ModTsFileStatus::Running;
     }
-    else{
-        write_packet_cnt++;
-        file_out_.write((const char*)buffer, TS_PACKET_LENGTH);
+    else {
+        if (!writePacket(buffer)) {
+            return ModTsFileStatus::Err;
+        }
         return ModTsFileStatus::Running;
     }
 }
 
 // 获得叠加的跳变
-int64_t ModTsFile::getPtsChange(Media media_type, int pid, u_int64_t cur_pts){
+int64_t ModTsFile::getPtsChange(Media media_type, int pid, uint64_t cur_pts) {
     int64_t pts_change = 0;
-    for(auto iter = pts_pattern_list_.begin(); iter != pts_pattern_list_.end(); iter++){
+    for (auto iter = pts_pattern_list_.begin(); iter != pts_pattern_list_.end(); ) {
         FuncPattern* pattern = iter->get();
-        // 超时的pts pattern删除
-        if(cur_time_ > pattern->end_sec){
-            Log::info(__FILE__, __LINE__, "At sec %f, pattern overtime, so remove a pattern", cur_time_);
+        // 超过 end_sec 的 pattern 删除；end_sec < 0 表示无终点
+        if (patternExpired(pattern, cur_time_)) {
+            Log::debug(__FILE__, __LINE__, "At sec %.3f, pts pattern overtime, remove pattern", cur_time_);
             iter = pts_pattern_list_.erase(iter);
-            iter--;
-        }
-        // PID 直接匹配模式：如果指定了 target_pid，优先使用 PID 匹配
-        else if(pattern->target_pid > 0){
-            if(pid != pattern->target_pid){
-                continue;
-            }
-        }
-        // Media 匹配模式：未指定 PID 时使用 media 匹配
-        else if(pattern->media != Media::all && pattern->media != media_type){
             continue;
         }
-        // 符合条件的操作
-        if(cur_time_ >= pattern->start_sec && cur_time_ <= pattern->end_sec){
+        if (patternMatches(pattern, media_type, pid) && patternInWindow(pattern, cur_time_)) {
             int64_t base_pts = pattern->pts_base;
-            PtsFunc func = pattern->pts_func;
-            switch (func)
-            {
+            switch (pattern->pts_func) {
             case PtsFunc::add:
-                pts_change += static_cast<int64_t>(base_pts);
+                pts_change = satAdd(pts_change, base_pts);
                 break;
             case PtsFunc::minus:
-                pts_change -= static_cast<int64_t>(base_pts);
+                pts_change = satAdd(pts_change, -base_pts);
                 break;
-            case PtsFunc::sin:
-                pts_change += static_cast<int64_t>(sin(cur_time_) * base_pts);
+            case PtsFunc::sin: {
+                // 注意：sin 的参数为 cur_time_ 弧度（周期 2π 秒）
+                double value = std::sin(cur_time_) * static_cast<double>(base_pts);
+                pts_change = satAdd(pts_change, static_cast<int64_t>(value));
                 break;
-            case PtsFunc::pulse:
-                pts_change += static_cast<int64_t>((sin(cur_time_) >= 0 ? 1 : -1) * base_pts);
+            }
+            case PtsFunc::pulse: {
+                int64_t delta = (std::sin(cur_time_) >= 0.0) ? base_pts : -base_pts;
+                pts_change = satAdd(pts_change, delta);
                 break;
-            case PtsFunc::mult:
-                // 时间速率调整: new_pts = cur_pts * pts_base, 所以 change = new_pts - cur_pts
-                pts_change += static_cast<int64_t>(pattern->pts_base * static_cast<double>(cur_pts)) - static_cast<int64_t>(cur_pts);
-                Log::debug(__FILE__, __LINE__, "mult func at %f sec, pts_change: %lld, cur_pts: %llu",
-                           cur_time_, pts_change, cur_pts);
+            }
+            case PtsFunc::mult: {
+                // 叠加语义：每个 pattern 独立基于原始 cur_pts 计算增量，再相加
+                double new_pts = pattern->mult_factor * static_cast<double>(cur_pts);
+                if (std::isfinite(new_pts) && new_pts >= 0.0 && new_pts <= 9.0e18) {
+                    int64_t delta = static_cast<int64_t>(new_pts) - static_cast<int64_t>(cur_pts);
+                    pts_change = satAdd(pts_change, delta);
+                    Log::debug(__FILE__, __LINE__, "mult func at %.3f sec, pts_change: %" PRId64 ", cur_pts: %" PRIu64,
+                               cur_time_, delta, cur_pts);
+                } else {
+                    Log::warning(__FILE__, __LINE__, "mult func produced out-of-range pts at %.3f sec, skipped", cur_time_);
+                }
                 break;
+            }
             default:
                 break;
             }
         }
+        ++iter;
     }
     return pts_change;
 }
 
-
-// 修改PTS，增加pts_change值
-bool ModTsFile::changePTS(u_char* buffer, int buffer_length, int64_t pts_change){
-    (void)buffer_length;  // 未使用但保留以兼容接口
-    if(buffer == nullptr){
+// 修改 PTS，增加 pts_change 值（模 2^33）
+bool ModTsFile::changePTS(uint8_t* buffer, int buffer_length, int64_t pts_change, uint8_t prefix_bits) {
+    if (buffer == nullptr || buffer_length < 5) {
         return false;
     }
-    bool positive = true;
-    if(pts_change < 0){
-        positive = false;
-    }
-    uint64_t u_pts_change = 0;
-    if(positive){
-        u_pts_change = pts_change;
-    }
-    else{
-        u_pts_change = -pts_change;
-    }
-
-
-    uint64_t pts_num = combinePts((char*)buffer);
-    Log::debug(__FILE__, __LINE__, "u_pts_change: %llu, pts_num: %llu", u_pts_change, pts_num);
-
-    if(positive){
-        pts_num += u_pts_change;
-        if(pts_num > 8589934591L){
-            pts_num -= 8589934591L;
-        }
-    }
-    else{
-        if(u_pts_change > pts_num){
-            pts_num += 8589934591L;
-        }
-        pts_num -= u_pts_change;
-    }
-
-    Log::debug(__FILE__, __LINE__, "Final pts_num: %llu", pts_num);
-    rewritePts((char*)buffer, pts_num);
+    uint64_t pts_num = combinePts(buffer);
+    uint64_t new_pts = wrapPtsDelta(pts_num, pts_change);
+    Log::debug(__FILE__, __LINE__, "changePTS: old %" PRIu64 ", delta %" PRId64 ", new %" PRIu64,
+               pts_num, pts_change, new_pts);
+    rewritePts(reinterpret_cast<char*>(buffer), new_pts, prefix_bits);
     return true;
 }
 
-// 修改DTS，增加pts_change值
-bool ModTsFile::changeDTS(u_char* buffer, int buffer_length, int64_t dts_change){
-    (void)buffer_length;  // 未使用但保留以兼容接口
-    if(buffer == nullptr){
+// 修改 DTS，增加 dts_change 值（模 2^33）
+bool ModTsFile::changeDTS(uint8_t* buffer, int buffer_length, int64_t dts_change) {
+    if (buffer == nullptr || buffer_length < 5) {
         return false;
     }
-    bool positive = true;
-    if(dts_change < 0){
-        positive = false;
-    }
-    uint64_t u_dts_change = 0;
-    if(positive){
-        u_dts_change = dts_change;
-    }
-    else{
-        u_dts_change = -dts_change;
-    }
-
-    uint64_t dts_num = combinePts((char*)buffer);
-
-    if(positive){
-        dts_num += u_dts_change;
-        if(dts_num > 8589934591L){
-            dts_num -= 8589934591L;
-        }
-    }
-    else{
-        if(u_dts_change > dts_num){
-            dts_num += 8589934591L;
-        }
-        dts_num -= u_dts_change;
-    }
-
-    rewritePts((char*)buffer, dts_num);  // PTS和DTS格式相同，可以用同一函数覆写
+    uint64_t dts_num = combinePts(buffer);
+    uint64_t new_dts = wrapPtsDelta(dts_num, dts_change);
+    Log::debug(__FILE__, __LINE__, "changeDTS: old %" PRIu64 ", delta %" PRId64 ", new %" PRIu64,
+               dts_num, dts_change, new_dts);
+    rewritePts(reinterpret_cast<char*>(buffer), new_dts, 0x1);
     return true;
 }
 
-// 覆写pts（MPEG-2 TS PTS 格式）
-void ModTsFile::rewritePts(char* payload, u_int64_t pts){
-    // PTS 编码格式：5字节，33位PTS值，带有标记位
-    // byte[0]: '0010' + PTS[32..30] + marker (bit 4)
-    // byte[1]: PTS[29..22]
-    // byte[2]: PTS[21..15] + marker (bit 0)
-    // byte[3]: PTS[14..7]
-    // byte[4]: PTS[6..0] + marker (bit 0)
-
-    payload[0] = (char)(0x21 | ((pts >> 29) & 0x0E));  // '0010'=0x20, marker=0x01, PTS bits[32-30]
-    payload[1] = (char)((pts >> 22) & 0xFF);           // PTS bits[29-22]
-    payload[2] = (char)(0x01 | ((pts >> 14) & 0xFE));  // marker + PTS bits[21-15]
-    payload[3] = (char)((pts >> 7) & 0xFF);            // PTS bits[14-7]
-    payload[4] = (char)(0x01 | ((pts << 1) & 0xFE));   // marker + PTS bits[6-0]
+// 覆写 pts（MPEG-2 TS PTS 格式）
+// prefix_bits: 0x2 = 仅 PTS（0010）；0x3 = PTS+DTS 中的 PTS（0011）；0x1 = DTS（0001）
+void ModTsFile::rewritePts(char* payload, uint64_t pts, uint8_t prefix_bits) {
+    payload[0] = static_cast<char>(((prefix_bits & 0x0F) << 4) | 0x01 | (((pts >> 30) & 0x07ULL) << 1));
+    payload[1] = static_cast<char>((pts >> 22) & 0xFFULL);
+    payload[2] = static_cast<char>(0x01 | ((pts >> 14) & 0xFEULL));
+    payload[3] = static_cast<char>((pts >> 7) & 0xFFULL);
+    payload[4] = static_cast<char>(0x01 | ((pts << 1) & 0xFEULL));
 }
 
+std::pair<unsigned, unsigned> ModTsFile::findPtsfromPes(const uint8_t* buffer, int buffer_length) {
+    if (buffer == nullptr || buffer_length < 9) {
+        return std::make_pair(0u, 0u);
+    }
 
-// 查看是否成功
-bool ModTsFile::Success(){
-    return be_success_;
+    // 起始码 0x000001
+    if (buffer[0] != 0x00 || buffer[1] != 0x00 || buffer[2] != 0x01) {
+        return std::make_pair(0u, 0u);
+    }
+
+    uint8_t stream_id = buffer[3];
+    switch (stream_id) {
+    case STREAM_ID_PROGRAM_STREAM_MAP:
+    case STREAM_ID_PADDING_STREAM:
+    case STREAM_ID_PRIVATE_STREAM_2:
+    case STREAM_ID_ECM_STREAM:
+    case STREAM_ID_EMM_STREAM:
+    case STREAM_ID_DSMCC_STREAM:
+    case STREAM_ID_H222_E_STREAM:
+    case STREAM_ID_PROGRAM_STREAM_DIRECTORY:
+        return std::make_pair(0u, 0u);
+    default:
+        break;
+    }
+
+    int cur_position = 6;  // 3 字节起始码 + 1 字节 stream_id + 2 字节 pes_packet_length
+    if (buffer_length - cur_position < 3) {
+        return std::make_pair(0u, 0u);
+    }
+
+    uint8_t byte0 = buffer[cur_position];
+    uint8_t byte1 = buffer[cur_position + 1];
+    uint8_t marker_bits = (byte0 >> 6) & 0x03;
+    uint8_t pts_dts_indicator = (byte1 >> 6) & 0x03;
+
+    if (marker_bits != 2) {
+        return std::make_pair(0u, 0u);
+    }
+    if (pts_dts_indicator == 0x00) {
+        return std::make_pair(0u, 0u);
+    }
+
+    cur_position += 3;  // 跳过 optional PES header 的 flags + header_length
+
+    if (pts_dts_indicator == 0b11) {
+        // PTS + DTS：各 5 字节
+        if (buffer_length - cur_position < 10) {
+            return std::make_pair(0u, 0u);
+        }
+        if (!validTimestampField(buffer + cur_position, false) ||
+            !validTimestampField(buffer + cur_position + 5, true)) {
+            return std::make_pair(0u, 0u);
+        }
+        return std::make_pair(static_cast<unsigned>(cur_position), static_cast<unsigned>(cur_position + 5));
+    }
+    if (pts_dts_indicator == 0b10) {
+        // 仅 PTS
+        if (buffer_length - cur_position < 5) {
+            return std::make_pair(0u, 0u);
+        }
+        if (!validTimestampField(buffer + cur_position, false)) {
+            return std::make_pair(0u, 0u);
+        }
+        return std::make_pair(static_cast<unsigned>(cur_position), 0u);
+    }
+    // 0b01 是禁止值
+    return std::make_pair(0u, 0u);
 }
 
-std::pair<unsigned, unsigned> ModTsFile::findPtsfromPes(u_char* buffer, int buffer_length){
-    if(buffer == nullptr || buffer_length < 9){
-        return std::make_pair(0,0);
-    }
-    int cur_position = 0;
-    // 解析pes头部，一共5字节
-    PesPacketHeader pes_header;
-    memcpy(&pes_header, buffer, 5);
-
-    // 当前包没有pes头
-    if(pes_header.start_code_prefix[0] != 0x00 ||
-    pes_header.start_code_prefix[1] != 0x00 ||
-    pes_header.start_code_prefix[2] != 0x01){
-        return std::make_pair(0,0);
-    }
-    // 这几类stream_id不解析pts
-    else if(pes_header.stream_id[0] == STREAM_ID_PROGRAM_STREAM_MAP ||
-            pes_header.stream_id[0] == STREAM_ID_PADDING_STREAM ||
-            pes_header.stream_id[0] == STREAM_ID_PRIVATE_STREAM_2 ||
-            pes_header.stream_id[0] == STREAM_ID_ECM_STREAM ||
-            pes_header.stream_id[0] == STREAM_ID_EMM_STREAM ||
-            pes_header.stream_id[0] == STREAM_ID_PROGRAM_STREAM_DIRECTORY ||
-            pes_header.stream_id[0] == STREAM_ID_DSMCC_STREAM ||
-            pes_header.stream_id[0] == STREAM_ID_H222_E_STREAM
-    ){
-        return std::make_pair(0,0);
-    }
-    else{
-        cur_position += 6;
-    }
-
-    // 直接解析 OptionalPesHeader（避免内存分配）
-    if(buffer_length - cur_position < 3){
-        return std::make_pair(0,0);
-    }
-
-    u_char byte0 = buffer[cur_position];
-    u_char byte1 = buffer[cur_position + 1];
-    u_char pts_dts_indicator = (byte1 >> 6) & 0x03;
-    u_char marker_bits = (byte0 >> 6) & 0x03;
-
-    // 如果开头不是2，就不是pes adaptation header
-    if(marker_bits != 2){
-        return std::make_pair(0,0);
-    }
-    // pts_dts指示表示并不存在pts_dts
-    if(pts_dts_indicator == 0b00){
-        return std::make_pair(0,0);
-    }
-
-    // 有optional header与pts/dts，先移动位置
-    cur_position += 3;
-
-    if(pts_dts_indicator == 0b11){
-        return std::make_pair(cur_position, cur_position+5);
-    }
-    // 只有PTS存在
-    else if(pts_dts_indicator == 0b10){
-        return std::make_pair(cur_position, 0);
-    }
-    else{
-        return std::make_pair(0,0);
-    }
-}
-
-// 从字节中获取pts的数据/其实pts和dts储存数值的位置都是一样的
-u_int64_t ModTsFile::combinePts(char buffer[5]) {
-    u_int64_t pts_num = 0;
-    pts_num |= ((u_int64_t)buffer[0] & 0b00001110) << 29;
-    pts_num |= ((u_int64_t)buffer[1] & 0b11111111) << 22;
-    pts_num |= ((u_int64_t)buffer[2] & 0b11111110) << 14;
-    pts_num |= ((u_int64_t)buffer[3] & 0b11111111) << 7;
-    pts_num |= ((u_int64_t)buffer[4] & 0b11111110) >> 1;
+// 从字节中获取 pts 的数据（PTS 和 DTS 储存数值的位置相同）
+uint64_t ModTsFile::combinePts(const uint8_t buffer[5]) const {
+    uint64_t pts_num = 0;
+    pts_num |= (static_cast<uint64_t>(buffer[0]) & 0x0EULL) << 29;
+    pts_num |= (static_cast<uint64_t>(buffer[1]) & 0xFFULL) << 22;
+    pts_num |= (static_cast<uint64_t>(buffer[2]) & 0xFEULL) << 14;
+    pts_num |= (static_cast<uint64_t>(buffer[3]) & 0xFFULL) << 7;
+    pts_num |= (static_cast<uint64_t>(buffer[4]) & 0xFEULL) >> 1;
     return pts_num;
 }
 
-
-// 去除后缀
-std::string ModTsFile::removeSuffix(const std::string& str, const std::string& suffix)
-{
-    if (str.length() >= suffix.length() && str.compare(str.length() - suffix.length(), suffix.length(), suffix) == 0) {
-        return str.substr(0, str.length() - suffix.length());
+// 根据 PTS 差，计算时间差（秒），处理 33 位回绕
+double ModTsFile::getTimeDiff(uint64_t start_pts, uint64_t end_pts) const {
+    int64_t diff = static_cast<int64_t>((end_pts + kPtsModU - start_pts % kPtsModU) % kPtsModU);
+    if (diff > kPtsMod / 2) {
+        diff -= kPtsMod;
     }
-    return str;
+    return static_cast<double>(diff) / 90000.0;
 }
 
-// 更换输出文件名
-bool ModTsFile::changeOutputFile(std::ofstream* file_out, std::string& file_name, int slice_count){
-    (void)file_out;  // 未使用但保留以兼容接口
-    file_out_.close();
-    std::string new_file_name = removeSuffix(file_name, ".ts") + "_" + std::to_string(slice_count) + ".ts";
-    file_out_.open(new_file_name.c_str(), std::ios_base::out);
-    if(!file_out_.is_open()){
-        std::cerr << "Failed to open the file "  << new_file_name << std::endl;
-        return false;
+// 依照 PAT 对 pmt list 进行整理，删除 PAT 中不存在的 PMT
+void ModTsFile::refreshPmtPidList() {
+    if (pat_ == nullptr) {
+        return;
     }
-    return true;
-}
-
-// 根据pts差，计算时间差（s）
-double ModTsFile::getTimeDiff(u_int64_t start_pts_, u_int64_t end_pts){
-    int64_t time_diff = 0;
-    if(end_pts > start_pts_){
-        time_diff = end_pts - start_pts_;
-        return (double)time_diff / 90000;
-    }
-    else{
-        time_diff = start_pts_ - end_pts;
-        return -((double)time_diff / 90000);
-    }
-}
-
-// 依照PAT对pmt list 进行一轮整理，删除pat中不存在的pmt
-void ModTsFile::refreshPmtPidList(){
-    // 获取pat中的program的PMT pid列表pat_pmt_pid_list
     std::vector<int> pat_pmt_pid_list;
-    for(auto iter : pat_->program){
-        int i = iter.network_program_map_PID;
-        pat_pmt_pid_list.push_back(i);
+    for (const auto& program : pat_->program) {
+        pat_pmt_pid_list.push_back(static_cast<int>(program.network_program_map_PID));
     }
 
-    // 删除现在不存在的pmt pid
-    for(auto iter = pmt_pair_list_.begin(); iter != pmt_pair_list_.end(); iter++){
-        int cur_pid = (*iter).first;
-        // pat的pid列表中没找到的PMT pid，需要删除
-        if(std::find(pat_pmt_pid_list.begin(), pat_pmt_pid_list.end(), cur_pid) == pat_pmt_pid_list.end()){
-            iter = pmt_pair_list_.erase(iter);
-            iter--;
-        }
-    }
+    pmt_pair_list_.erase(
+        std::remove_if(pmt_pair_list_.begin(), pmt_pair_list_.end(),
+                       [&](const std::pair<int, std::unique_ptr<TsPMT>>& item) {
+                           return std::find(pat_pmt_pid_list.begin(), pat_pmt_pid_list.end(), item.first) ==
+                                  pat_pmt_pid_list.end();
+                       }),
+        pmt_pair_list_.end());
 }
 
-// 查找pid是否为pmt
-bool ModTsFile::isPmtPacket(const int pid){
-    if(pat_ != nullptr){
-        for(auto iter : pat_->program){
-            if(pid == iter.network_program_map_PID){
+bool ModTsFile::isPmtPacket(const int pid) const {
+    if (pat_ != nullptr) {
+        for (const auto& program : pat_->program) {
+            if (pid == static_cast<int>(program.network_program_map_PID)) {
                 return true;
             }
         }
@@ -1115,64 +1047,57 @@ bool ModTsFile::isPmtPacket(const int pid){
     return false;
 }
 
-// 获取指定PID的流类型（内部辅助函数）
-uint8_t ModTsFile::getStreamTypeByPid(const int pid){
-    for(auto& pmt_pair : pmt_pair_list_){
-        auto& pmt = pmt_pair.second;
-        if(pmt != nullptr){
-            for(auto program : pmt->PMT_Stream){
-                if(pid == program.elementary_PID){
-                    return program.stream_type;
+uint8_t ModTsFile::getStreamTypeByPid(const int pid) const {
+    for (const auto& pmt_pair : pmt_pair_list_) {
+        const auto& pmt = pmt_pair.second;
+        if (pmt != nullptr) {
+            for (const auto& stream : pmt->PMT_Stream) {
+                if (pid == static_cast<int>(stream.elementary_PID)) {
+                    return stream.stream_type;
                 }
             }
         }
     }
-    return 0;  // 未找到返回0
+    return 0;
 }
 
-// 查找pid是否为音频
-bool ModTsFile::isAudioPacket(const int pid){
-    if(pat_ == nullptr || isPmtPacket(pid)){
+bool ModTsFile::isAudioPacket(const int pid) const {
+    if (pat_ == nullptr || isPmtPacket(pid)) {
         return false;
     }
     uint8_t type = getStreamTypeByPid(pid);
     return (type != 0) && isAudioStream(type);
 }
 
-// 查找pid是否为视频
-bool ModTsFile::isVideoPacket(const int pid){
-    if(pat_ == nullptr || isPmtPacket(pid)){
+bool ModTsFile::isVideoPacket(const int pid) const {
+    if (pat_ == nullptr || isPmtPacket(pid)) {
         return false;
     }
     uint8_t type = getStreamTypeByPid(pid);
     return (type != 0) && isVideoStream(type);
 }
 
-// 从当前已经解析的列表中查找pid是否存在
-bool ModTsFile::hasPmtNodeFromList(const int pid){
-    for(auto& pmt_pair : pmt_pair_list_){
-        if(pid == pmt_pair.first){
+bool ModTsFile::hasPmtNodeFromList(const int pid) const {
+    for (const auto& pmt_pair : pmt_pair_list_) {
+        if (pid == pmt_pair.first) {
             return true;
         }
     }
     return false;
 }
 
-// 更新pmt Node的信息
-bool ModTsFile::refreshPmtNodeIntoList(const int pid, std::unique_ptr<TsPMT> pmt){
-    for(auto iter = pmt_pair_list_.begin(); iter != pmt_pair_list_.end(); iter++){
-        if(pid == iter->first){
-            iter = pmt_pair_list_.erase(iter);
-            pmt_pair_list_.push_back(std::make_pair(pid, std::move(pmt)));
+bool ModTsFile::refreshPmtNodeIntoList(const int pid, std::unique_ptr<TsPMT> pmt) {
+    for (auto& pmt_pair : pmt_pair_list_) {
+        if (pid == pmt_pair.first) {
+            pmt_pair.second = std::move(pmt);
             return true;
         }
     }
     return false;
 }
 
-// 判断当前类型是否为视频
 bool ModTsFile::isVideoStream(uint8_t streamType) {
-    switch(streamType) {
+    switch (streamType) {
         case STREAMTYPE_11172_VIDEO:
         case STREAMTYPE_13818_VIDEO:
         case STREAMTYPE_H264_VIDEO:
@@ -1186,9 +1111,8 @@ bool ModTsFile::isVideoStream(uint8_t streamType) {
     }
 }
 
-// 判断当前类型是否为音频
 bool ModTsFile::isAudioStream(uint8_t streamType) {
-    switch(streamType) {
+    switch (streamType) {
         case STREAMTYPE_11172_AUDIO:
         case STREAMTYPE_13818_AUDIO:
         case STREAMTYPE_AC3_AUDIO:
@@ -1201,169 +1125,142 @@ bool ModTsFile::isAudioStream(uint8_t streamType) {
 }
 
 // 检查是否有 pattern 指定了该 PID（用于 PID 直接匹配模式）
-bool ModTsFile::hasPidPattern(const int pid) {
-    // 检查 pts_pattern_list_ 中是否有指定该 PID 的 pattern
-    for(auto& pattern : pts_pattern_list_) {
-        if(pattern->target_pid > 0 && pattern->target_pid == pid) {
+bool ModTsFile::hasPidPattern(const int pid) const {
+    for (const auto& pattern : pts_pattern_list_) {
+        if (pattern->target_pid >= 0 && pattern->target_pid == pid) {
             return true;
         }
     }
-    // 检查 loss_repeat_list_ 中是否有指定该 PID 的 pattern
-    for(auto& pattern : loss_repeat_list_) {
-        if(pattern->target_pid > 0 && pattern->target_pid == pid) {
+    for (const auto& pattern : loss_repeat_list_) {
+        if (pattern->target_pid >= 0 && pattern->target_pid == pid) {
             return true;
         }
     }
-    // 检查 ts_err_list_ 中是否有指定该 PID 的 pattern
-    for(auto& pattern : ts_err_list_) {
-        if(pattern->target_pid > 0 && pattern->target_pid == pid) {
+    for (const auto& pattern : ts_err_list_) {
+        if (pattern->target_pid >= 0 && pattern->target_pid == pid) {
             return true;
         }
     }
     return false;
 }
 
-// 返回-1，代表删除，返回0，代表不变，返回1，代表重复
-int ModTsFile::shouldDeleteThisPack(Media media_type, int pid){
-    int ans = 0;
+bool ModTsFile::rollPercent(double percent) {
+    if (percent <= 0.0) {
+        return false;
+    }
+    if (percent >= 100.0) {
+        return true;
+    }
+    std::uniform_real_distribution<double> dist(0.0, 100.0);
+    return dist(rng_) < percent;
+}
 
-    // 空的时候返回0
-    if(loss_repeat_list_.empty()){
+// 返回-1，代表删除，返回0，代表不变，返回1，代表重复（多个 pattern 独立累计，删除优先）
+int ModTsFile::shouldDeleteThisPack(Media media_type, int pid) {
+    if (loss_repeat_list_.empty()) {
         return 0;
     }
 
-    // 循环次数
-    for(auto iter = loss_repeat_list_.begin(); iter != loss_repeat_list_.end() ; iter++){
+    bool do_delete = false;
+    bool do_repeat = false;
+
+    for (auto iter = loss_repeat_list_.begin(); iter != loss_repeat_list_.end(); ) {
         FuncPattern* pattern = iter->get();
-        if(cur_time_ >  pattern->end_sec){
-            Log::debug(__FILE__, __LINE__, "At sec %f, pattern overtime, so remove", cur_time_);
+        if (patternExpired(pattern, cur_time_)) {
+            Log::debug(__FILE__, __LINE__, "At sec %.3f, loss/repeat pattern overtime, remove", cur_time_);
             iter = loss_repeat_list_.erase(iter);
-            iter--;
-        }
-        // PID 直接匹配模式：如果指定了 target_pid，优先使用 PID 匹配
-        else if(pattern->target_pid > 0){
-            if(pid != pattern->target_pid){
-                continue;
-            }
-        }
-        // Media 匹配模式：未指定 PID 时使用 media 匹配
-        else if(pattern->media != Media::all && pattern->media != media_type){
             continue;
         }
-        // 符合条件的执行操作
-        if(cur_time_ >= pattern->start_sec && cur_time_ <=  pattern->end_sec){
-            // random delete
-            if(pattern->pts_func == PtsFunc::loss){
-                Log::debug(__FILE__, __LINE__, "get a loss func");
-                int rate = static_cast<int>(pattern->pts_base) % 100;
-                int rand = std::rand() % 100;
-                if(rand <= rate || pattern->pts_base >= 100){
-                    Log::debug(__FILE__, __LINE__, "delete a packet at pid %d", pid);
-                    ans = -1;
+        if (patternMatches(pattern, media_type, pid) && patternInWindow(pattern, cur_time_)) {
+            if (pattern->pts_func == PtsFunc::loss) {
+                if (rollPercent(static_cast<double>(pattern->pts_base))) {
+                    do_delete = true;
                 }
-                else{
-                    ans = 0;
+            } else if (pattern->pts_func == PtsFunc::repeate) {
+                if (rollPercent(static_cast<double>(pattern->pts_base))) {
+                    do_repeat = true;
                 }
-            }
-            else if(pattern->pts_func == PtsFunc::repeate){
-                Log::debug(__FILE__, __LINE__, "get a repeate func");
-                int rate = static_cast<int>(pattern->pts_base) % 100;
-                int rand = std::rand() % 100;
-                if(rand <= rate || pattern->pts_base >= 100){
-                    Log::debug(__FILE__, __LINE__, "repeate a packet at pid %d", pid);
-                    ans = 1;
+            } else if (pattern->pts_func == PtsFunc::pat_delete) {
+                if (pid == 0) {
+                    do_delete = true;
                 }
-                else{
-                    ans = 0;
+            } else if (pattern->pts_func == PtsFunc::pmt_delete) {
+                if (isPmtPacket(pid)) {
+                    do_delete = true;
                 }
-            }
-            else if(pattern->pts_func == PtsFunc::pat_delete){
-                Log::debug(__FILE__, __LINE__, "get a pat_delete func");
-                if(pid == 0){
-                    Log::debug(__FILE__, __LINE__, "delete a PAT at pid %d", pid);
-                    ans = -1;
-                }
-                else{
-                    ans = 0;
-                }
-            }
-            else if(pattern->pts_func == PtsFunc::pmt_delete){
-                Log::debug(__FILE__, __LINE__, "get a pmt_delete func");
-                if(isPmtPacket(pid)){
-                    Log::debug(__FILE__, __LINE__, "delete a PMT at pid %d", pid);
-                    ans = -1;
-                }
-                else{
-                    ans = 0;
-                }
-            }
-            else{
-                Log::debug(__FILE__, __LINE__, "get an unknown func");
             }
         }
+        ++iter;
     }
 
-    return ans;
+    if (do_delete) {
+        return -1;
+    }
+    if (do_repeat) {
+        return 1;
+    }
+    return 0;
 }
 
 // 查看是否需要填充空包
-bool ModTsFile::shouldFillWithNull(Media media_type, int pid){
-    if(ts_err_list_.empty()){
+// null 语义：在匹配时间窗内把包原地替换为标准空包；pts_base 为 0 或 100 时总是替换，1..99 时按百分比概率替换
+bool ModTsFile::shouldFillWithNull(Media media_type, int pid) {
+    if (ts_err_list_.empty()) {
         return false;
     }
-    // 循环次数
-    for(auto iter = ts_err_list_.begin(); iter != ts_err_list_.end() ; iter++){
+    for (auto iter = ts_err_list_.begin(); iter != ts_err_list_.end(); ) {
         FuncPattern* pattern = iter->get();
-        // 删除超时部分
-        if(cur_time_ >  pattern->end_sec){
-            Log::debug(__FILE__, __LINE__, "At sec %f, pattern overtime, so remove", cur_time_);
+        if (patternExpired(pattern, cur_time_)) {
+            Log::debug(__FILE__, __LINE__, "At sec %.3f, null pattern overtime, remove", cur_time_);
             iter = ts_err_list_.erase(iter);
-            iter--;
-        }
-        // PID 直接匹配模式：如果指定了 target_pid，优先使用 PID 匹配
-        else if(pattern->target_pid > 0){
-            if(pid != pattern->target_pid){
-                continue;
-            }
-        }
-        // Media 匹配模式：未指定 PID 时使用 media 匹配
-        else if(pattern->media != Media::all && pattern->media != media_type){
             continue;
         }
-        // 符合条件的执行操作
-        if(cur_time_ >= pattern->start_sec && cur_time_ <=  pattern->end_sec){
-            // 返回可以填充空包的结果
-            if(pattern->pts_func == PtsFunc::null){
+        if (patternMatches(pattern, media_type, pid) && patternInWindow(pattern, cur_time_) &&
+            pattern->pts_func == PtsFunc::null) {
+            if (rollPercent(static_cast<double>(pattern->pts_base))) {
                 return true;
             }
         }
+        ++iter;
     }
     return false;
 }
 
-// 从头开始写空包（标准空包PID为0x1FFF）
-void ModTsFile::writeNullPack(char* payload, int buffer_length){
-    static long long null_pack_cnt = 0;
-    Log::debug(__FILE__, __LINE__, "Write %lld nullpack", null_pack_cnt++);
-    if(payload == nullptr || buffer_length < TS_PACKET_LENGTH){
+// 从头开始写空包（标准空包 PID 为 0x1FFF，payload 填 0xFF）
+void ModTsFile::writeNullPack(char* payload, int buffer_length) {
+    if (payload == nullptr || buffer_length < TS_PACKET_LENGTH) {
         return;
     }
+    null_pack_cnt++;
+    Log::debug(__FILE__, __LINE__, "Write null pack #%" PRId64, static_cast<int64_t>(null_pack_cnt));
 
-    // 写入标准空包头部（PID=0x1FFF）
-    payload[0] = 0x47;  // sync_byte
-    payload[1] = 0x1F;  // PID高5位（0x1FFF的高5位是0x1F）
-    payload[2] = 0xFF;  // PID低8位
-    payload[3] = 0x10;  // adaptation_field_control=0x01（只有payload），continuity_counter=0
-
-    // 填充剩余内容为0
-    memset((void*)(payload + 4), 0, buffer_length - 4);
+    uint8_t* p = reinterpret_cast<uint8_t*>(payload);
+    p[0] = 0x47;  // sync_byte
+    p[1] = 0x1F;  // PID 高 5 位（0x1FFF 的高 5 位）
+    p[2] = 0xFF;  // PID 低 8 位
+    p[3] = 0x10;  // adaptation_field_control=0x01（仅负载），continuity_counter=0
+    std::memset(p + 4, 0xFF, TS_PACKET_LENGTH - 4);
 }
 
-/*------------------------------- Debugging Func -------------------------------*/
-// debugging用，输出byte
-void printBinaryDigits(unsigned char byte) {
-    for (int i = 7; i >= 0; --i) {
-        int bit = (byte >> i) & 1;
-        std::cout << bit;
+// 写出单个数据包：按 PID 应用重复包导致的 CC 偏移
+bool ModTsFile::writePacket(uint8_t* pkt) {
+    int pid = static_cast<int>(((pkt[1] & 0x1F) << 8) | pkt[2]);
+    if (pid != NULL_PID) {
+        auto it = cc_shift_.find(pid);
+        if (it != cc_shift_.end() && it->second != 0) {
+            uint8_t cc = static_cast<uint8_t>((pkt[3] & 0x0F) + it->second) & 0x0F;
+            pkt[3] = static_cast<uint8_t>((pkt[3] & 0xF0) | cc);
+        }
     }
+    return writeOutput(pkt);
+}
+
+bool ModTsFile::writeOutput(const uint8_t* pkt) {
+    file_out_.write(reinterpret_cast<const char*>(pkt), TS_PACKET_LENGTH);
+    if (!file_out_) {
+        Log::error(__FILE__, __LINE__, "Failed to write output packet");
+        return false;
+    }
+    write_packet_cnt++;
+    return true;
 }
